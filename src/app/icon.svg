@@ -1,0 +1,25 @@
+<svg width="64" height="64" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="mint" x1="16" y1="48" x2="48" y2="14" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#12C87E"/>
+      <stop offset="55%" stop-color="#24DDA2"/>
+      <stop offset="100%" stop-color="#44EECD"/>
+    </linearGradient>
+    <linearGradient id="violet" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A794FF"/>
+      <stop offset="55%" stop-color="#7C5CFF"/>
+      <stop offset="100%" stop-color="#44EECD"/>
+    </linearGradient>
+    <linearGradient id="obs" x1="12" y1="8" x2="52" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#162138"/>
+      <stop offset="100%" stop-color="#070B14"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="#070B14"/>
+  <polygon points="32,6 54,19 54,45 32,58 10,45 10,19" fill="url(#obs)" stroke="url(#violet)" stroke-width="2.2"/>
+  <path d="M18.5 45.5 L22.5 39.8 H41.5 L45.5 45.5 H34.8 V42 H29.2 V45.5 Z" fill="url(#mint)" fill-opacity="0.85"/>
+  <path d="M23 37.2 L26.2 31.6 H37.8 L41 37.2 H34.4 V34.2 H29.6 V37.2 Z" fill="url(#mint)" fill-opacity="0.94"/>
+  <polygon points="32,16.5 38.2,28.8 25.8,28.8" fill="url(#mint)"/>
+  <circle cx="32" cy="24.6" r="1.7" fill="#070B14"/>
+  <rect x="31.2" y="25.3" width="1.6" height="3.2" rx="0.6" fill="#070B14"/>
+</svg>
