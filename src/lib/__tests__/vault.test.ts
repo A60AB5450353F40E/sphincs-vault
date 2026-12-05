@@ -145,19 +145,8 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
   // ═══════════════════════════════════════════════════════════════════════════
   // 2. LIVE BCH MAINNET PROOF BYTE-FOR-BYTE MATCH
   // ═══════════════════════════════════════════════════════════════════════════
-  it("compiles byte-for-byte identical P2SH32 redeemScripts & CashAddrs to live BCH Mainnet proofs", async () => {
-    // Proof 1: v1 Plain BCH spend mined in Mainnet block #980,254 (tx a6991db9...ce5)
-    const pkV1 = hexToBytes("607fee33b3ba6e8bf1076078431ddeb1c6b14b98e72d8e22670ce516cdfe4640");
-    const cV1 = compileVaultContract(pkV1, "bitcoincash", "v1-bch");
-    expect(cV1.redeemScript.length).toBe(1243);
-    expect(cV1.redeemHash32Hex).toBe(
-      "da9d02205498da9325f244a8d733dc5efa887267dac9252d9496e45a3e0ef90e"
-    );
-    expect(cV1.cashAddr).toBe(
-      "bitcoincash:p0df6q3q2jvd4ye97fz234enm3004zrjvldvjffdjjtwgk37pmusufhw4dt5l"
-    );
-
-    // Proof 2: v2 CashTokens + SIGHASH_UTXOS spend on Mainnet (tx 6302dd40...f86)
+  it("compiles byte-for-byte identical P2SH32 redeemScript, CashAddrs & Bitauth IDE template to live BCH Mainnet proof", async () => {
+    // Live CashTokens + SIGHASH_UTXOS spend on Mainnet (tx 6302dd40...f86)
     const pkV2 = hexToBytes("e76a8e57b1238d95213301c78c089c0e53558c9f0cbb937df0ccfdda6739ef4a");
     const cV2 = compileVaultContract(pkV2, "bitcoincash", "v2-cashtokens");
     expect(cV2.redeemScript.length).toBe(1412);
@@ -171,49 +160,41 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
       "bitcoincash:rdv2knkkr23unt3gp0eefr55rtwceeuyd0x0le0yuk987v0j94kwu2h85wsxs"
     );
 
-    // Annotated Bitauth IDE templates compile via @bitauth/libauth to exact byte-for-byte
-    // identical P2SH32 locking scripts & redeemScripts for both live mainnet proofs!
-    for (const [ver, pkHex, expected] of [
-      ["v2-cashtokens", bytesToHex(pkV2), cV2],
-      ["v1-bch", bytesToHex(pkV1), cV1],
-    ] as const) {
-      const tpl = buildVaultBitauthTemplate({ pubkey32Hex: pkHex, version: ver });
-      const p2shCompiler = walletTemplateToCompilerBch(tpl);
-      const p2shCompiled = p2shCompiler.generateBytecode({ data: {}, scriptId: "prevout_0" });
-      expect(p2shCompiled.success).toBe(true);
-      if (!p2shCompiled.success) throw new Error(JSON.stringify(p2shCompiled.errors));
-      expect(bytesToHex(p2shCompiled.bytecode)).toBe(expected.lockingScriptHex);
+    // Annotated Bitauth IDE template compiles via @bitauth/libauth to exact byte-for-byte
+    // identical P2SH32 locking script & redeemScript for the live mainnet proof
+    const tpl = buildVaultBitauthTemplate({
+      pubkey32Hex: bytesToHex(pkV2),
+      label: "Live Mainnet Proof",
+    });
+    const p2shCompiler = walletTemplateToCompilerBch(tpl);
+    const p2shCompiled = p2shCompiler.generateBytecode({ data: {}, scriptId: "prevout_0" });
+    expect(p2shCompiled.success).toBe(true);
+    if (!p2shCompiled.success) throw new Error(JSON.stringify(p2shCompiled.errors));
+    expect(bytesToHex(p2shCompiled.bytecode)).toBe(cV2.lockingScriptHex);
 
-      // Also verify inner redeemScript bytes directly!
-      const rawTpl = structuredClone(tpl);
-      delete rawTpl.scripts.prevout_0.lockingType;
-      const rawCompiler = walletTemplateToCompilerBch(rawTpl);
-      const rawCompiled = rawCompiler.generateBytecode({ data: {}, scriptId: "prevout_0" });
-      expect(rawCompiled.success).toBe(true);
-      if (!rawCompiled.success) throw new Error(JSON.stringify(rawCompiled.errors));
-      expect(rawCompiled.bytecode.length).toBe(expected.redeemScript.length);
-      expect(bytesToHex(rawCompiled.bytecode)).toBe(expected.redeemScriptHex);
-    }
+    const rawTpl = structuredClone(tpl);
+    delete rawTpl.scripts.prevout_0.lockingType;
+    const rawCompiler = walletTemplateToCompilerBch(rawTpl);
+    const rawCompiled = rawCompiler.generateBytecode({ data: {}, scriptId: "prevout_0" });
+    expect(rawCompiled.success).toBe(true);
+    if (!rawCompiled.success) throw new Error(JSON.stringify(rawCompiled.errors));
+    expect(rawCompiled.bytecode.length).toBe(cV2.redeemScript.length);
+    expect(bytesToHex(rawCompiled.bytecode)).toBe(cV2.redeemScriptHex);
 
     // Verify Bitauth IDE import URL compresses with RFC 1950 zlib and round-trips cleanly
-    const v2Tpl = buildVaultBitauthTemplate({
-      pubkey32Hex: bytesToHex(pkV2),
-      version: "v2-cashtokens",
-      label: "Mainnet Proof #2",
-    });
-    const ideUrl = await encodeBitauthIdeImportUrl(v2Tpl);
+    const ideUrl = await encodeBitauthIdeImportUrl(tpl);
     expect(ideUrl.startsWith("https://ide.bitauth.com/import-template/")).toBe(true);
     const b64url = ideUrl.slice("https://ide.bitauth.com/import-template/".length);
     const inflated = JSON.parse(
       inflateSync(Buffer.from(b64url, "base64url")).toString("utf8")
     ) as { name: string };
-    expect(inflated.name).toBe(v2Tpl.name);
+    expect(inflated.name).toBe(tpl.name);
   });
 
   // ═══════════════════════════════════════════════════════════════════════════
   // 3. FROZEN DERIVATION KNOWN-ANSWER TESTS + SECURITY GUARDS
   // ═══════════════════════════════════════════════════════════════════════════
-  it("matches frozen derivation KAT vectors, hides tokenCashAddr on v1, rejects corrupted 64B keys, and enforces conservative passphrase entropy", async () => {
+  it("matches frozen derivation KAT vectors, rejects corrupted 64B keys, and enforces conservative passphrase entropy", async () => {
     // Frozen KATs — any accidental domain string or prompt drift breaks this immediately!
     const anchorMsg = buildWalletAnchorMessage("mainnet");
     expect(bytesToHex(sha256(new TextEncoder().encode(anchorMsg)))).toBe(
@@ -256,14 +237,13 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
       "715d6b61c2871fb8e3e719e038c09685fb2947fb926c2880e46e6a9697fd0ea4b43c984e01a2b07693fb4ed8920e9352e366aadc7f6c1fe8d6eb589d6e5522a0"
     );
 
-    // v1 vaults MUST NOT expose tokenCashAddr (prevents locking CashTokens in v1!)
-    const v1Watch = createWatchOnlyVault({
+    // Watch-only vaults expose token-aware P2SH32 CashAddr (r...)
+    const watchRec = createWatchOnlyVault({
       pubkey32Hex: TEST_CONTRACT_V2.pubkey32Hex,
       network: "mainnet",
-      version: "v1-bch",
     });
-    expect(v1Watch.tokenCashAddr).toBeUndefined();
-    expect(v1Watch.cashAddr.startsWith("bitcoincash:p")).toBe(true);
+    expect(watchRec.tokenCashAddr.startsWith("bitcoincash:r")).toBe(true);
+    expect(watchRec.cashAddr.startsWith("bitcoincash:p")).toBe(true);
 
     // Corrupted 64-byte secret key import MUST be rejected (re-derives PK.root!)
     const corruptedSk = TEST_KP.secretKey.slice();

@@ -6,7 +6,9 @@ import type { Unsubscribe } from "@rpckit/core";
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
+  Check,
   Code2,
+  Copy,
   Download,
   ExternalLink,
   History,
@@ -15,7 +17,6 @@ import {
   Plus,
   RefreshCw,
   Server,
-  ShieldAlert,
   ShieldCheck,
   Unlock,
   Wallet,
@@ -54,7 +55,6 @@ import {
   rehydrateCachedPublicVault,
   toCachedPublicVault,
 } from "@/lib/vault/public";
-import type { VaultScriptVersion } from "@/lib/vault/script";
 import { type VaultCryptoProgress, getVaultWorker } from "@/lib/vault/worker-client";
 import { formatSatsToBch, hexToAsciiPreview, truncateMiddle } from "@/lib/format";
 import { WalletConnectModal } from "./WalletConnectModal";
@@ -63,7 +63,7 @@ import { DepositTab } from "./DepositTab";
 import { WithdrawTab } from "./WithdrawTab";
 import { ScriptInspectorTab } from "./ScriptInspectorTab";
 
-type VaultWorkspaceTab = "deposit" | "withdraw" | "utxos" | "script";
+type VaultWorkspaceTab = "deposit" | "withdraw" | "activity" | "script";
 
 const PUBLIC_CACHE_KEY = "sphincs_vault_public_cache_v1";
 const BCMR_PREFS_KEY = "sphincsvault_bcmr_prefs_v1";
@@ -102,12 +102,11 @@ function saveBcmrPrefs(prefs: BcmrPrefs): void {
   }
 }
 
-/** Non-secret UI metadata only — masterSecret & seckeys live strictly inside vault.worker.ts! */
+/** Non-secret UI metadata only — masterSecret & seckeys stay strictly inside vault.worker.ts. */
 interface ActiveSessionMeta {
   sourceMode: "wallet-passphrase" | "pq-mnemonic";
   quantumSafe: boolean;
   network: BchNetworkId;
-  version: VaultScriptVersion;
 }
 
 export function SphincsVaultApp() {
@@ -129,30 +128,30 @@ export function SphincsVaultApp() {
   const [bcmrEnabled, setBcmrEnabled] = useState(true);
   const [bcmrIndexerUrl, setBcmrIndexerUrl] = useState(netCfg.bcmrIndexerUrl);
   const [pendingWatchVault, setPendingWatchVault] = useState<VaultRecord | null>(null);
-  const [customServerOpen, setCustomServerOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [customServerInput, setCustomServerInput] = useState("");
   const [customBcmrInput, setCustomBcmrInput] = useState(netCfg.bcmrIndexerUrl);
   const [wsStatus, setWsStatus] = useState<"connecting" | "connected" | "error">("connecting");
-  const [blockHeight, setBlockHeight] = useState<number | null>(null);
   const [connectModalOpen, setConnectModalOpen] = useState(false);
+  const [copiedActiveAddr, setCopiedActiveAddr] = useState(false);
 
-  // Encrypted backup export modal state
+  // Encrypted backup modal
   const [backupModalOpen, setBackupModalOpen] = useState(false);
   const [backupPass, setBackupPass] = useState("");
   const [backupConfirmPass, setBackupConfirmPass] = useState("");
   const [exportingBackup, setExportingBackup] = useState(false);
 
-  // Vault discovery & state (strictly public metadata on main thread!)
-  const [scriptVersion, setScriptVersion] = useState<VaultScriptVersion>("v2-cashtokens");
+  // Vault state (public metadata only on main thread)
   const [masterSession, setMasterSession] = useState<ActiveSessionMeta | null>(null);
   const [vaults, setVaults] = useState<VaultRecord[]>([]);
   const [activeVaultId, setActiveVaultId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<VaultWorkspaceTab>("deposit");
+  const [activitySubTab, setActivitySubTab] = useState<"utxos" | "txs">("utxos");
   const [showUnlockPanel, setShowUnlockPanel] = useState(true);
   const [isDeriving, setIsDeriving] = useState(false);
   const [deriveProgress, setDeriveProgress] = useState<VaultCryptoProgress | null>(null);
 
-  // Chain data for discovered vaults & connected wallet
+  // Chain state
   const [vaultUtxosById, setVaultUtxosById] = useState<Record<string, FulcrumUtxo[]>>({});
   const [vaultHistoryById, setVaultHistoryById] = useState<Record<string, FulcrumHistoryItem[]>>(
     {}
@@ -169,9 +168,6 @@ export function SphincsVaultApp() {
   const bcmrRef = useRef<BcmrMetadataMap>({});
   bcmrRef.current = bcmrByCategory;
 
-  // Monotonic generation counter invalidated on every network switch, script-version switch,
-  // or worker lock so stale in-flight unlock/derive/import promises can NEVER commit cross-network
-  // or stale session state.
   const sessionGenRef = useRef(0);
   const lastNetworkRef = useRef<BchNetworkId>(network);
   if (lastNetworkRef.current !== network) {
@@ -179,7 +175,6 @@ export function SphincsVaultApp() {
     sessionGenRef.current += 1;
   }
 
-  // Reset Fulcrum server, restore persisted BCMR prefs, clear stale caches & WIPE worker secrets on network change
   useEffect(() => {
     const prefs = loadBcmrPrefs();
     const savedCustomUrl = prefs.customUrls?.[network];
@@ -203,9 +198,6 @@ export function SphincsVaultApp() {
     void getVaultWorker().lockAll();
   }, [network]);
 
-  // Automatically resolve BCMR token & NFT metadata for all vault + connected wallet CashTokens.
-  // Gated by `bcmrPrefsNetwork === network` so a network switch NEVER fires a stale request
-  // against the previous network's BCMR indexer URL!
   useEffect(() => {
     if (bcmrPrefsNetwork !== network || !bcmrEnabled) return;
     const allTokenUtxos: FulcrumUtxo[] = [];
@@ -232,24 +224,7 @@ export function SphincsVaultApp() {
     };
   }, [vaultUtxosById, walletUtxos, network, bcmrPrefsNetwork, bcmrEnabled, bcmrIndexerUrl]);
 
-  // Clear active master session & abort in-flight derivations when switching script version
-  const handleScriptVersionChange = (nextVersion: VaultScriptVersion) => {
-    if (nextVersion === scriptVersion) return;
-    sessionGenRef.current += 1;
-    setScriptVersion(nextVersion);
-    setIsDeriving(false);
-    setDeriveProgress(null);
-    if (masterSession && masterSession.version !== nextVersion) {
-      setMasterSession(null);
-      setVaults((prev) => prev.map((v) => ({ ...v, hasSecret: false })));
-      void getVaultWorker().lockAll();
-      toast.info(`Switched to ${nextVersion} — worker secrets cleared; re-unlock to derive.`);
-    } else if (isDeriving) {
-      void getVaultWorker().lockAll();
-    }
-  };
-
-  // Load non-secret public vault cache for the active network on mount / network switch
+  // Load non-secret public vault cache for active network (dropping any legacy v1 entries)
   useEffect(() => {
     try {
       const raw = localStorage.getItem(PUBLIC_CACHE_KEY);
@@ -259,15 +234,15 @@ export function SphincsVaultApp() {
         setShowUnlockPanel(true);
         return;
       }
-      const all = JSON.parse(raw) as CachedPublicVault[];
+      const all = JSON.parse(raw) as Array<CachedPublicVault & { version?: string }>;
       const forNet = all
-        .filter((v) => v.network === network)
+        .filter((v) => v.network === network && v.version === "v2-cashtokens")
         .map((c) => rehydrateCachedPublicVault(c));
       setVaults(forNet);
       setActiveVaultId((prev) =>
         prev && forNet.some((v) => v.id === prev) ? prev : (forNet[0]?.id ?? null)
       );
-      if (forNet.length > 0) setShowUnlockPanel(false);
+      setShowUnlockPanel(forNet.length === 0);
     } catch {
       // ignore corrupted cache
     }
@@ -276,8 +251,8 @@ export function SphincsVaultApp() {
   const persistPublicVaults = useCallback((nextVaults: VaultRecord[], net: BchNetworkId) => {
     try {
       const raw = localStorage.getItem(PUBLIC_CACHE_KEY);
-      const existing: CachedPublicVault[] = raw ? JSON.parse(raw) : [];
-      const others = existing.filter((v) => v.network !== net);
+      const existing: Array<CachedPublicVault & { version?: string }> = raw ? JSON.parse(raw) : [];
+      const others = existing.filter((v) => v.network !== net && v.version === "v2-cashtokens");
       const merged = [...others, ...nextVaults.map(toCachedPublicVault)];
       localStorage.setItem(PUBLIC_CACHE_KEY, JSON.stringify(merged));
     } catch {
@@ -287,55 +262,48 @@ export function SphincsVaultApp() {
 
   const getTransport = useCallback(() => getFulcrumTransport(fulcrumUrlRef.current), []);
 
-  // Sync all vaults' UTXOs (including CashTokens!) & history from Fulcrum
-  const syncVaultsChainData = useCallback(
-    async (targetVaults?: VaultRecord[]) => {
-      const list = targetVaults ?? vaultsRef.current;
-      if (list.length === 0) return;
-      const reqNet = lastNetworkRef.current;
-      const reqFulcrum = fulcrumUrlRef.current;
-      setIsSyncingVaults(true);
-      try {
-        const transport = getFulcrumTransport(reqFulcrum);
-        const results = await Promise.all(
-          list.map(async (v) => {
-            const [utxos, hist] = await Promise.all([
-              fetchScripthashUtxos(v.electrumScripthash, transport),
-              fetchScripthashHistory(v.electrumScripthash, transport),
-            ]);
-            return { id: v.id, utxos, hist };
-          })
-        );
-        if (lastNetworkRef.current !== reqNet || fulcrumUrlRef.current !== reqFulcrum) {
-          return;
-        }
-        const nextUtxos: Record<string, FulcrumUtxo[]> = {};
-        const nextHist: Record<string, FulcrumHistoryItem[]> = {};
-        for (const r of results) {
-          nextUtxos[r.id] = r.utxos;
-          nextHist[r.id] = r.hist.sort((a, b) => {
-            if (a.height <= 0 && b.height > 0) return -1;
-            if (b.height <= 0 && a.height > 0) return 1;
-            return b.height - a.height;
-          });
-        }
-        setVaultUtxosById((prev) => ({ ...prev, ...nextUtxos }));
-        setVaultHistoryById((prev) => ({ ...prev, ...nextHist }));
-        setWsStatus("connected");
-      } catch {
-        if (lastNetworkRef.current === reqNet && fulcrumUrlRef.current === reqFulcrum) {
-          setWsStatus("error");
-        }
-      } finally {
-        if (lastNetworkRef.current === reqNet && fulcrumUrlRef.current === reqFulcrum) {
-          setIsSyncingVaults(false);
-        }
+  const syncVaultsChainData = useCallback(async (targetVaults?: VaultRecord[]) => {
+    const list = targetVaults ?? vaultsRef.current;
+    if (list.length === 0) return;
+    const reqNet = lastNetworkRef.current;
+    const reqFulcrum = fulcrumUrlRef.current;
+    setIsSyncingVaults(true);
+    try {
+      const transport = getFulcrumTransport(reqFulcrum);
+      const results = await Promise.all(
+        list.map(async (v) => {
+          const [utxos, hist] = await Promise.all([
+            fetchScripthashUtxos(v.electrumScripthash, transport),
+            fetchScripthashHistory(v.electrumScripthash, transport),
+          ]);
+          return { id: v.id, utxos, hist };
+        })
+      );
+      if (lastNetworkRef.current !== reqNet || fulcrumUrlRef.current !== reqFulcrum) return;
+      const nextUtxos: Record<string, FulcrumUtxo[]> = {};
+      const nextHist: Record<string, FulcrumHistoryItem[]> = {};
+      for (const r of results) {
+        nextUtxos[r.id] = r.utxos;
+        nextHist[r.id] = r.hist.sort((a, b) => {
+          if (a.height <= 0 && b.height > 0) return -1;
+          if (b.height <= 0 && a.height > 0) return 1;
+          return b.height - a.height;
+        });
       }
-    },
-    []
-  );
+      setVaultUtxosById((prev) => ({ ...prev, ...nextUtxos }));
+      setVaultHistoryById((prev) => ({ ...prev, ...nextHist }));
+      setWsStatus("connected");
+    } catch {
+      if (lastNetworkRef.current === reqNet && fulcrumUrlRef.current === reqFulcrum) {
+        setWsStatus("error");
+      }
+    } finally {
+      if (lastNetworkRef.current === reqNet && fulcrumUrlRef.current === reqFulcrum) {
+        setIsSyncingVaults(false);
+      }
+    }
+  }, []);
 
-  // Sync connected wallet's UTXOs (plain BCH + CashTokens) for 1-click Deposit / Fee Sponsorship
   const syncWalletUtxos = useCallback(async () => {
     if (!walletAddress) {
       setWalletUtxos([]);
@@ -348,22 +316,15 @@ export function SphincsVaultApp() {
       const decoded = decodeAddress(walletAddress, BCH_NETWORKS[reqNet].cashAddrPrefix, true);
       const sh = lockingScriptToElectrumScripthash(decoded.lockingScript);
       const utxos = await fetchScripthashUtxos(sh, getFulcrumTransport(reqFulcrum));
-      if (lastNetworkRef.current !== reqNet || fulcrumUrlRef.current !== reqFulcrum) {
-        return;
-      }
+      if (lastNetworkRef.current !== reqNet || fulcrumUrlRef.current !== reqFulcrum) return;
       setWalletUtxos(utxos);
     } catch {
-      if (lastNetworkRef.current === reqNet) {
-        setWalletUtxos([]);
-      }
+      if (lastNetworkRef.current === reqNet) setWalletUtxos([]);
     } finally {
-      if (lastNetworkRef.current === reqNet) {
-        setIsLoadingWalletUtxos(false);
-      }
+      if (lastNetworkRef.current === reqNet) setIsLoadingWalletUtxos(false);
     }
   }, [walletAddress, network]);
 
-  // Connect Fulcrum WSS & subscribe to new blocks
   useEffect(() => {
     let active = true;
     let unsub: Unsubscribe | null = null;
@@ -372,14 +333,12 @@ export function SphincsVaultApp() {
     void (async () => {
       try {
         const transport = getFulcrumTransport(fulcrumUrl);
-        const tip = await fetchBlockTip(transport);
+        await fetchBlockTip(transport);
         if (!active) return;
-        setBlockHeight(tip.height);
         setWsStatus("connected");
         void syncVaultsChainData();
         void syncWalletUtxos();
-        unsub = await subscribeBlockHeaders((hdr) => {
-          setBlockHeight(hdr.height);
+        unsub = await subscribeBlockHeaders(() => {
           void syncVaultsChainData();
           void syncWalletUtxos();
         }, transport);
@@ -394,7 +353,6 @@ export function SphincsVaultApp() {
     };
   }, [fulcrumUrl, syncVaultsChainData, syncWalletUtxos]);
 
-  // Merge newly derived/unlocked vaults into state (upgrading watch-only cached entries to unlocked!)
   const mergeVaults = useCallback(
     (incoming: VaultRecord[], selectFirst = false) => {
       const matching = incoming.filter((v) => v.network === network);
@@ -427,12 +385,6 @@ export function SphincsVaultApp() {
     [network, persistPublicVaults]
   );
 
-  /**
-   * Deterministic BIP-44-style gap-limit discovery via Fulcrum (up to index 256):
-   * Scans derived P2SH32 vaults #0, #1, ... until DISCOVERY_GAP_LIMIT consecutive empty
-   * vaults are observed, keeping every used vault plus 1 fresh unused vault ready for deposit.
-   * Aborts cleanly if `sessionGenRef.current !== gen` (network/version switch or worker lock).
-   */
   const runGapLimitDiscovery = useCallback(
     async (session: ActiveSessionMeta, initialBatch: VaultRecord[], gen: number) => {
       const transport = getTransport();
@@ -449,7 +401,7 @@ export function SphincsVaultApp() {
           return null;
         }
         setDeriveProgress({
-          stage: `Scanning Fulcrum for vaults #${batch[0].index}–#${batch[batch.length - 1].index}…`,
+          stage: `Scanning vaults #${batch[0].index}–#${batch[batch.length - 1].index}…`,
           fraction: 0.85,
         });
 
@@ -481,13 +433,11 @@ export function SphincsVaultApp() {
           else consecutiveUnused++;
         }
 
-        if (consecutiveUnused >= DISCOVERY_GAP_LIMIT || nextStart >= MAX_DISCOVERY_INDEX) {
-          break;
-        }
+        if (consecutiveUnused >= DISCOVERY_GAP_LIMIT || nextStart >= MAX_DISCOVERY_INDEX) break;
 
         batch = await getVaultWorker().deriveBatch({
           network: session.network,
-          version: session.version,
+          version: "v2-cashtokens",
           startIndex: nextStart,
           count: DISCOVERY_GAP_LIMIT,
           onProgress: (p) => {
@@ -527,14 +477,13 @@ export function SphincsVaultApp() {
   const handleUnlockWithWallet = async (signatureBase64: string, passphrase: string) => {
     const gen = sessionGenRef.current;
     const targetNet = network;
-    const targetVer = scriptVersion;
     setIsDeriving(true);
     try {
       const res = await getVaultWorker().unlockFromWallet({
         signatureBase64,
         quantumPassphrase: passphrase,
         network: targetNet,
-        version: targetVer,
+        version: "v2-cashtokens",
         startIndex: 0,
         count: DISCOVERY_GAP_LIMIT,
         onProgress: (p) => {
@@ -549,7 +498,6 @@ export function SphincsVaultApp() {
         sourceMode: "wallet-passphrase",
         quantumSafe: res.quantumSafe,
         network: targetNet,
-        version: targetVer,
       };
       setMasterSession(session);
       const disc = await runGapLimitDiscovery(session, res.vaults, gen);
@@ -558,9 +506,7 @@ export function SphincsVaultApp() {
         return;
       }
       setShowUnlockPanel(false);
-      toast.success(
-        `Unlocked ${disc.kept.length} P2SH32 SPHINCS+ vault(s) in isolated worker (${disc.usedCount} with on-chain history)!`
-      );
+      toast.success(`Unlocked ${disc.kept.length} vault(s)`);
     } finally {
       if (sessionGenRef.current === gen) {
         setIsDeriving(false);
@@ -572,14 +518,13 @@ export function SphincsVaultApp() {
   const handleUnlockWithMnemonic = async (mnemonic: string, passphrase: string) => {
     const gen = sessionGenRef.current;
     const targetNet = network;
-    const targetVer = scriptVersion;
     setIsDeriving(true);
     try {
       const res = await getVaultWorker().unlockFromMnemonic({
         mnemonic,
         passphrase,
         network: targetNet,
-        version: targetVer,
+        version: "v2-cashtokens",
         startIndex: 0,
         count: DISCOVERY_GAP_LIMIT,
         onProgress: (p) => {
@@ -594,7 +539,6 @@ export function SphincsVaultApp() {
         sourceMode: "pq-mnemonic",
         quantumSafe: true,
         network: targetNet,
-        version: targetVer,
       };
       setMasterSession(session);
       const disc = await runGapLimitDiscovery(session, res.vaults, gen);
@@ -603,9 +547,7 @@ export function SphincsVaultApp() {
         return;
       }
       setShowUnlockPanel(false);
-      toast.success(
-        `Unlocked ${disc.kept.length} standalone PQ vault(s) in isolated worker (${disc.usedCount} with on-chain history)!`
-      );
+      toast.success(`Unlocked ${disc.kept.length} vault(s)`);
     } finally {
       if (sessionGenRef.current === gen) {
         setIsDeriving(false);
@@ -615,22 +557,19 @@ export function SphincsVaultApp() {
   };
 
   const handleDeriveNextVault = async () => {
-    if (!masterSession || masterSession.network !== network || masterSession.version !== scriptVersion) {
+    if (!masterSession || masterSession.network !== network) {
       setShowUnlockPanel(true);
-      toast.info("Unlock your vault session for the active network/version first to derive a new vault.");
+      toast.info("Unlock your vault session first to derive a new vault.");
       return;
     }
     const gen = sessionGenRef.current;
     setIsDeriving(true);
     try {
-      const maxIndex = vaults.reduce(
-        (m, v) => (v.version === masterSession.version && v.index > m ? v.index : m),
-        -1
-      );
+      const maxIndex = vaults.reduce((m, v) => (v.index > m ? v.index : m), -1);
       const nextIdx = maxIndex + 1;
       const derived = await getVaultWorker().deriveBatch({
         network: masterSession.network,
-        version: masterSession.version,
+        version: "v2-cashtokens",
         startIndex: nextIdx,
         count: 1,
         onProgress: (p) => {
@@ -644,7 +583,7 @@ export function SphincsVaultApp() {
       mergeVaults(derived, true);
       await syncVaultsChainData(derived);
       if (sessionGenRef.current !== gen) return;
-      toast.success(`Derived fresh PQ Vault #${nextIdx}`);
+      toast.success(`Derived PQ Vault #${nextIdx}`);
     } finally {
       if (sessionGenRef.current === gen) {
         setIsDeriving(false);
@@ -655,8 +594,6 @@ export function SphincsVaultApp() {
 
   const handleAddWatchVault = (rec: VaultRecord) => {
     if (rec.network !== network) {
-      // Cross-network watch vault (e.g., clicking a Mainnet proof while on Chipnet):
-      // queue it and switch networks first so it merges & syncs on the target network!
       setPendingWatchVault(rec);
       setNetwork(rec.network);
       return;
@@ -666,7 +603,6 @@ export function SphincsVaultApp() {
     void syncVaultsChainData([rec]);
   };
 
-  // Commit a queued cross-network watch vault ONLY after the target network & its Fulcrum URL commit
   useEffect(() => {
     if (!pendingWatchVault || pendingWatchVault.network !== network) return;
     if (!BCH_NETWORKS[network].fulcrumServers.some((s) => s.url === fulcrumUrl)) return;
@@ -678,11 +614,7 @@ export function SphincsVaultApp() {
     toast.success(`Switched to ${BCH_NETWORKS[network].name} & loaded ${target.label}`);
   }, [pendingWatchVault, network, fulcrumUrl, mergeVaults, syncVaultsChainData]);
 
-  const handleImportSecret = async (params: {
-    seckeyOrSeedHex: string;
-    version: VaultScriptVersion;
-    label?: string;
-  }) => {
+  const handleImportSecret = async (params: { seckeyOrSeedHex: string; label?: string }) => {
     const gen = sessionGenRef.current;
     const targetNet = network;
     setIsDeriving(true);
@@ -690,7 +622,7 @@ export function SphincsVaultApp() {
       const rec = await getVaultWorker().importSecret({
         seckeyOrSeedHex: params.seckeyOrSeedHex,
         network: targetNet,
-        version: params.version,
+        version: "v2-cashtokens",
         label: params.label,
         onProgress: (p) => {
           if (sessionGenRef.current === gen) setDeriveProgress(p);
@@ -751,7 +683,7 @@ export function SphincsVaultApp() {
     await getVaultWorker().lockAll();
     setMasterSession(null);
     setVaults((prev) => prev.map((v) => ({ ...v, hasSecret: false })));
-    toast.info("Zeroed and cleared all SLH-DSA secret buffers inside the Web Worker.");
+    toast.info("Cleared all secrets from Web Worker memory");
   };
 
   const downloadJson = (filename: string, obj: unknown) => {
@@ -781,10 +713,10 @@ export function SphincsVaultApp() {
         index: active.index,
         pubkey32Hex: active.pubkey32Hex,
         cashAddr: active.cashAddr,
-        ...(active.tokenCashAddr ? { tokenCashAddr: active.tokenCashAddr } : {}),
+        tokenCashAddr: active.tokenCashAddr,
         redeemScriptHex: active.redeemScriptHex,
       });
-      toast.success("Exported watch-only public vault JSON (contains no secret key)");
+      toast.success("Exported watch-only public JSON");
     }
   };
 
@@ -792,7 +724,7 @@ export function SphincsVaultApp() {
     const active = vaults.find((v) => v.id === activeVaultId) ?? vaults[0];
     if (!active) return;
     if (backupPass.trim().length < 8) {
-      toast.error("Backup encryption passphrase must be at least 8 characters");
+      toast.error("Backup passphrase must be at least 8 characters");
       return;
     }
     if (backupPass !== backupConfirmPass) {
@@ -809,9 +741,9 @@ export function SphincsVaultApp() {
       setBackupPass("");
       setBackupConfirmPass("");
       setBackupModalOpen(false);
-      toast.success("Exported AES-256-GCM encrypted vault backup JSON!");
+      toast.success("Downloaded encrypted backup JSON");
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Failed to encrypt vault backup");
+      toast.error(e instanceof Error ? e.message : "Failed to encrypt backup");
     } finally {
       setExportingBackup(false);
     }
@@ -838,12 +770,12 @@ export function SphincsVaultApp() {
   const handleApplyCustomServer = () => {
     const trimmed = customServerInput.trim();
     if (!trimmed.startsWith("wss://") && !trimmed.startsWith("ws://")) {
-      toast.error("Enter a valid ws:// or wss:// Fulcrum Electrum WebSocket URL");
+      toast.error("Enter a valid ws:// or wss:// Fulcrum URL");
       return;
     }
     const trimmedBcmr = customBcmrInput.trim();
     if (bcmrEnabled && trimmedBcmr && !trimmedBcmr.startsWith("https://")) {
-      toast.error("BCMR indexer URL must use https://");
+      toast.error("BCMR URL must use https://");
       return;
     }
     setFulcrumUrl(trimmed);
@@ -863,8 +795,8 @@ export function SphincsVaultApp() {
       enabled: bcmrEnabled,
       customUrls: Object.keys(nextCustomUrls).length > 0 ? nextCustomUrls : undefined,
     });
-    setCustomServerOpen(false);
-    toast.success(`Updated endpoints (Fulcrum: ${trimmed})`);
+    setSettingsOpen(false);
+    toast.success("Updated node settings");
   };
 
   const activeVault = useMemo(
@@ -876,7 +808,6 @@ export function SphincsVaultApp() {
   const activeHistory = activeVault ? (vaultHistoryById[activeVault.id] ?? []) : [];
   const activeBchSat = activeUtxos.reduce((s, u) => s + BigInt(u.value), 0n);
 
-  // Aggregated CashToken holdings for the active vault (formatted with BCMR name, symbol & decimals)
   const activeTokenHoldings = useMemo(() => {
     const map = new Map<
       string,
@@ -899,43 +830,29 @@ export function SphincsVaultApp() {
     return Array.from(map.values());
   }, [activeUtxos]);
 
-  const totalVaultsBchSat = useMemo(() => {
-    let sum = 0n;
-    for (const v of vaults) {
-      for (const u of vaultUtxosById[v.id] ?? []) sum += BigInt(u.value);
-    }
-    return sum;
-  }, [vaults, vaultUtxosById]);
-
   const isCustomFulcrum = !netCfg.fulcrumServers.some((s) => s.url === fulcrumUrl);
+  const hasAnySecret = Boolean(masterSession || vaults.some((v) => v.hasSecret));
 
   return (
     <div className="relative flex min-h-screen flex-col bg-[#070B14] text-[#D3DDF0]">
       <AmbientVaultBackdrop />
 
-      {/* Clean, Minimal Top Navigation Bar */}
+      {/* Minimal Top Bar */}
       <header className="sticky top-0 z-30 border-b border-white/10 bg-[#070B14]/88 backdrop-blur-xl">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-5 py-3.5">
-          <div className="flex items-center gap-3">
-            <BrandMark size={40} variant="full" animated className="shrink-0" />
-            <div className="flex items-center gap-2.5">
-              <span className="font-display text-xl font-bold tracking-tight text-white">
-                SphincsVault
-              </span>
-              {network === "chipnet" && (
-                <span className="rounded-full border border-amber-400/40 bg-amber-400/15 px-2.5 py-0.5 text-xs font-semibold text-amber-300">
-                  Chipnet
-                </span>
-              )}
-            </div>
+        <div className="mx-auto flex max-w-4xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
+          <div className="flex items-center gap-2.5">
+            <BrandMark size={36} variant="full" animated className="shrink-0" />
+            <span className="font-display text-lg font-bold tracking-tight text-white">
+              SphincsVault
+            </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            {/* Mainnet / Chipnet Network Switcher */}
+          <div className="flex items-center gap-2">
+            {/* Network Toggle */}
             <div
               role="group"
-              aria-label="Bitcoin Cash network switcher"
-              className="flex rounded-xl border border-white/15 bg-[#0C1220] p-1 text-sm"
+              aria-label="Network switcher"
+              className="flex rounded-xl border border-white/12 bg-[#0C1220] p-0.5 text-xs"
             >
               {(["mainnet", "chipnet"] as const).map((net) => (
                 <button
@@ -946,7 +863,7 @@ export function SphincsVaultApp() {
                     setPendingWatchVault(null);
                     setNetwork(net);
                   }}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                  className={`rounded-lg px-2.5 py-1.5 font-medium transition disabled:opacity-50 ${
                     network === net
                       ? net === "mainnet"
                         ? "bg-[#12C87E]/20 text-[#24DDA2]"
@@ -954,93 +871,76 @@ export function SphincsVaultApp() {
                       : "text-[#9EB0CE] hover:text-white"
                   }`}
                 >
-                  <span
-                    className={`h-2 w-2 rounded-full ${
-                      net === "mainnet"
-                        ? network === "mainnet"
-                          ? "bg-[#24DDA2]"
-                          : "bg-[#9EB0CE]/40"
-                        : network === "chipnet"
-                          ? "bg-amber-400"
-                          : "bg-[#9EB0CE]/40"
-                    }`}
-                  />
                   {net === "mainnet" ? "Mainnet" : "Chipnet"}
                 </button>
               ))}
             </div>
 
-            {/* Compact Node & Privacy Settings Trigger */}
+            {/* Compact Node Settings Button */}
             <button
               type="button"
               onClick={() => {
                 setCustomServerInput(fulcrumUrl);
                 setCustomBcmrInput(bcmrIndexerUrl);
-                setCustomServerOpen((v) => !v);
+                setSettingsOpen((v) => !v);
               }}
-              title="Fulcrum node & BCMR privacy settings"
-              className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-sm transition ${
-                customServerOpen
+              title="Node & privacy settings"
+              aria-label="Node & privacy settings"
+              className={`relative rounded-xl border p-2 transition ${
+                settingsOpen
                   ? "border-[#24DDA2]/60 bg-[#12C87E]/10 text-white"
-                  : "border-white/12 bg-[#0C1220] text-[#D3DDF0] hover:border-white/25"
+                  : "border-white/12 bg-[#0C1220] text-[#9EB0CE] hover:text-white"
               }`}
             >
+              <Server className="h-4 w-4" />
               <span
-                className={`h-2 w-2 rounded-full ${
+                className={`absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full ${
                   wsStatus === "connected"
                     ? "bg-[#1BE38E]"
                     : wsStatus === "connecting"
-                      ? "animate-pulse bg-amber-400"
+                      ? "bg-amber-400"
                       : "bg-red-500"
                 }`}
               />
-              {blockHeight !== null ? (
-                <span className="tabular-nums font-mono text-xs text-[#9EB0CE]">
-                  #{blockHeight.toLocaleString()}
-                </span>
-              ) : (
-                <span className="text-xs text-[#9EB0CE]">Node</span>
-              )}
-              <Server className="h-4 w-4 text-[#9EB0CE]" />
             </button>
 
-            {/* Connect / Connected Wallet Button */}
+            {/* Wallet Button */}
             {connected && walletAddress ? (
-              <div className="flex items-center gap-2 rounded-xl border border-[#12C87E]/40 bg-[#12C87E]/10 px-3.5 py-2 text-sm">
+              <div className="flex items-center gap-1.5 rounded-xl border border-[#12C87E]/40 bg-[#12C87E]/10 px-3 py-1.5 text-xs">
                 <span className="font-medium text-[#24DDA2]">
-                  {walletName || (connectorKind === "injected" ? "Extension" : "WC2")}
+                  {walletName || (connectorKind === "injected" ? "Wallet" : "WC2")}
                 </span>
-                <span className="hidden font-mono text-xs text-white sm:inline">
-                  {truncateMiddle(walletAddress, 10, 6)}
+                <span className="hidden font-mono text-white sm:inline">
+                  {truncateMiddle(walletAddress, 8, 5)}
                 </span>
                 <button
                   type="button"
                   onClick={() => void disconnect()}
                   title="Disconnect wallet"
-                  className="rounded p-1 text-[#9EB0CE] hover:text-white"
+                  className="rounded p-0.5 text-[#9EB0CE] hover:text-white"
                 >
-                  <LogOut className="h-4 w-4" />
+                  <LogOut className="h-3.5 w-3.5" />
                 </button>
               </div>
             ) : (
               <button
                 type="button"
                 onClick={() => setConnectModalOpen(true)}
-                className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-[#15C981] to-[#26DDA3] px-4 py-2 text-sm font-semibold text-[#070B14] shadow-lg shadow-[#12C87E]/20 transition hover:brightness-110"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#12C87E] px-3.5 py-2 text-xs font-semibold text-[#070B14] transition hover:bg-[#24DDA2]"
               >
-                <Wallet className="h-4 w-4" />
-                Connect Wallet
+                <Wallet className="h-3.5 w-3.5" />
+                Connect
               </button>
             )}
           </div>
         </div>
 
-        {/* Node & Privacy Settings Drawer */}
-        {customServerOpen && (
-          <div className="border-t border-white/10 bg-[#0A101D]/98 px-5 py-4">
-            <div className="mx-auto max-w-6xl space-y-3 text-sm">
-              <div className="flex flex-wrap items-center gap-3">
-                <span className="w-36 shrink-0 font-medium text-[#9EB0CE]">Fulcrum Server</span>
+        {/* Settings Drawer */}
+        {settingsOpen && (
+          <div className="border-t border-white/10 bg-[#0A101D] px-4 py-4 sm:px-6">
+            <div className="mx-auto max-w-4xl space-y-3 text-sm">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="w-28 shrink-0 text-xs font-medium text-[#9EB0CE]">Fulcrum</span>
                 <select
                   value={isCustomFulcrum ? "__custom__" : fulcrumUrl}
                   onChange={(e) => {
@@ -1049,17 +949,17 @@ export function SphincsVaultApp() {
                       setCustomServerInput(e.target.value);
                     }
                   }}
-                  aria-label="Fulcrum preset server"
-                  className="rounded-xl border border-white/15 bg-[#070B14] px-3 py-2 font-mono text-sm text-white focus:border-[#24DDA2] focus:outline-none"
+                  aria-label="Fulcrum server"
+                  className="rounded-xl border border-white/15 bg-[#070B14] px-3 py-2 font-mono text-xs text-white focus:border-[#24DDA2] focus:outline-none"
                 >
                   {netCfg.fulcrumServers.map((s) => (
-                    <option key={s.url} value={s.url} className="bg-[#0C1220] text-white">
+                    <option key={s.url} value={s.url} className="bg-[#0C1220]">
                       {s.label}
                     </option>
                   ))}
                   {isCustomFulcrum && (
-                    <option value="__custom__" className="bg-[#0C1220] text-[#24DDA2]">
-                      Custom URL
+                    <option value="__custom__" className="bg-[#0C1220]">
+                      Custom
                     </option>
                   )}
                 </select>
@@ -1067,12 +967,12 @@ export function SphincsVaultApp() {
                   type="text"
                   value={customServerInput}
                   onChange={(e) => setCustomServerInput(e.target.value)}
-                  placeholder="wss://your-private-fulcrum:50004"
-                  className="min-w-[260px] flex-1 rounded-xl border border-white/15 bg-[#070B14] px-3.5 py-2 font-mono text-sm text-white focus:border-[#24DDA2] focus:outline-none"
+                  placeholder="wss://your-fulcrum:50004"
+                  className="min-w-[220px] flex-1 rounded-xl border border-white/15 bg-[#070B14] px-3 py-2 font-mono text-xs text-white focus:border-[#24DDA2] focus:outline-none"
                 />
               </div>
-              <div className="flex flex-wrap items-center gap-3">
-                <label className="flex w-36 shrink-0 cursor-pointer items-center gap-2 font-medium text-[#9EB0CE]">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <label className="flex w-28 shrink-0 cursor-pointer items-center gap-2 text-xs font-medium text-[#9EB0CE]">
                   <input
                     type="checkbox"
                     checked={bcmrEnabled}
@@ -1083,9 +983,9 @@ export function SphincsVaultApp() {
                       const prefs = loadBcmrPrefs();
                       saveBcmrPrefs({ ...prefs, enabled: next });
                     }}
-                    className="h-4 w-4 accent-[#12C87E]"
+                    className="h-3.5 w-3.5 accent-[#12C87E]"
                   />
-                  <span>BCMR Metadata</span>
+                  BCMR
                 </label>
                 <input
                   type="text"
@@ -1093,92 +993,55 @@ export function SphincsVaultApp() {
                   value={customBcmrInput}
                   onChange={(e) => setCustomBcmrInput(e.target.value)}
                   placeholder="https://bcmr.paytaca.com/api"
-                  className="min-w-[260px] flex-1 rounded-xl border border-white/15 bg-[#070B14] px-3.5 py-2 font-mono text-sm text-white focus:border-[#24DDA2] focus:outline-none disabled:opacity-45"
+                  className="min-w-[220px] flex-1 rounded-xl border border-white/15 bg-[#070B14] px-3 py-2 font-mono text-xs text-white focus:border-[#24DDA2] focus:outline-none disabled:opacity-45"
                 />
                 <button
                   type="button"
                   onClick={handleApplyCustomServer}
-                  className="rounded-xl bg-[#12C87E] px-4 py-2 font-semibold text-[#070B14] hover:bg-[#24DDA2]"
+                  className="rounded-xl bg-[#12C87E] px-3.5 py-2 text-xs font-semibold text-[#070B14] hover:bg-[#24DDA2]"
                 >
                   Apply
                 </button>
                 <button
                   type="button"
-                  onClick={() => setCustomServerOpen(false)}
-                  className="rounded-xl border border-white/15 px-3.5 py-2 text-[#9EB0CE] hover:text-white"
+                  onClick={() => setSettingsOpen(false)}
+                  className="rounded-xl border border-white/15 px-3 py-2 text-xs text-[#9EB0CE] hover:text-white"
                 >
                   Close
                 </button>
               </div>
-              <p className="text-xs text-[#9EB0CE]">
-                Privacy: Fulcrum observes queried scripthashes and BCMR observes queried token
-                categories alongside your IP. Point to your own nodes or disable BCMR above.
-              </p>
             </div>
           </div>
         )}
       </header>
 
-      <main className="relative z-10 mx-auto w-full max-w-6xl flex-1 space-y-6 px-5 py-7">
-        {/* Chipnet Testnet Banner */}
-        {network === "chipnet" && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-400/35 bg-amber-500/10 px-5 py-3.5 text-sm text-amber-100 backdrop-blur-md">
-            <div>
-              <strong className="text-amber-300">Chipnet Testnet:</strong> Using{" "}
-              <code className="text-amber-200">bchtest:</code> addresses — isolated from Mainnet.
-            </div>
-            <div className="flex items-center gap-2.5">
-              {netCfg.faucetUrl && (
-                <a
-                  href={netCfg.faucetUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/40 bg-amber-400/15 px-3.5 py-1.5 text-sm font-medium text-amber-200 hover:bg-amber-400/25"
-                >
-                  Free tBCH Faucet
-                  <ExternalLink className="h-3.5 w-3.5" />
-                </a>
-              )}
-              <button
-                type="button"
-                disabled={isDeriving}
-                onClick={() => setNetwork("mainnet")}
-                className="rounded-xl border border-white/15 px-3.5 py-1.5 text-sm text-[#D3DDF0] hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                Switch to Mainnet
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Connected Wallet Network Mismatch Banner */}
+      {/* Focused Single-Column Main Container */}
+      <main className="relative z-10 mx-auto w-full max-w-3xl flex-1 space-y-5 px-4 py-7 sm:px-6">
         {connected && walletNetworkMismatch && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-500/45 bg-red-500/10 px-5 py-3.5 text-sm text-red-100 backdrop-blur-md">
-            <div>
-              <strong className="text-red-300">Wrong Wallet Network:</strong> Connected wallet does
-              not match <strong>{netCfg.name}</strong>. Switch network in your wallet or reconnect.
-            </div>
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-500/45 bg-red-500/10 px-4 py-3 text-sm text-red-100">
+            <span>
+              Connected wallet is on the wrong network (expected <strong>{netCfg.name}</strong>).
+            </span>
             <button
               type="button"
               onClick={async () => {
                 await disconnect();
                 setConnectModalOpen(true);
               }}
-              className="rounded-xl bg-red-500/25 px-4 py-1.5 text-sm font-semibold text-red-100 hover:bg-red-500/35"
+              className="rounded-lg bg-red-500/25 px-3 py-1 text-xs font-semibold text-red-100 hover:bg-red-500/35"
             >
-              Reconnect for {netCfg.shortName}
+              Reconnect
             </button>
           </div>
         )}
 
-        {/* Unlock / Discovery Panel (focused centered card when active) */}
         {showUnlockPanel || vaults.length === 0 ? (
-          <div className="mx-auto max-w-2xl py-2 sm:py-4">
+          <div className="mx-auto max-w-xl py-2">
             <VaultUnlockPanel
-              version={scriptVersion}
-              onVersionChange={handleScriptVersionChange}
               isBusy={isDeriving}
               progress={deriveProgress}
+              canClose={vaults.length > 0}
+              onClose={() => setShowUnlockPanel(false)}
               onOpenConnectModal={() => setConnectModalOpen(true)}
               onUnlockWithWallet={handleUnlockWithWallet}
               onUnlockWithMnemonic={handleUnlockWithMnemonic}
@@ -1188,278 +1051,180 @@ export function SphincsVaultApp() {
             />
           </div>
         ) : (
-          <div className="glass-card flex flex-wrap items-center justify-between gap-4 rounded-2xl px-6 py-4">
-            <div className="flex flex-wrap items-center gap-4 text-sm">
-              <div className="flex items-baseline gap-2">
-                <span className="text-[#9EB0CE]">Total Balance</span>
-                <span className="tabular-nums text-pq-gradient font-mono text-lg font-bold">
-                  {formatSatsToBch(totalVaultsBchSat, netCfg.ticker)}
-                </span>
-              </div>
-              <span className="hidden text-white/15 sm:inline">|</span>
-              {masterSession ? (
-                masterSession.quantumSafe ? (
-                  <span className="inline-flex items-center gap-1.5 rounded-full bg-[#12C87E]/15 px-3 py-1 text-sm font-medium text-[#24DDA2]">
-                    <ShieldCheck className="h-4 w-4" />
-                    Unlocked (Quantum-Safe)
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 px-3 py-1 text-sm font-medium text-amber-300">
-                    <ShieldAlert className="h-4 w-4" />
-                    Weak Passphrase
-                  </span>
-                )
-              ) : vaults.some((v) => v.hasSecret) ? (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-sky-500/15 px-3 py-1 text-sm font-medium text-sky-300">
-                  <ShieldCheck className="h-4 w-4" />
-                  Imported Key Active
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-white/8 px-3 py-1 text-sm text-[#9EB0CE]">
-                  <Lock className="h-4 w-4" />
-                  Watch-Only
-                </span>
-              )}
-            </div>
+          activeVault && (
+            <>
+              {/* Unified Vault Hero Card (Switcher + Balance + Actions + Tabs) */}
+              <div className="glass-card rounded-2xl p-6">
+                {/* Row 1: Vault Switcher & Session Controls */}
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={activeVault.id}
+                      onChange={(e) => setActiveVaultId(e.target.value)}
+                      aria-label="Select vault"
+                      className="rounded-xl border border-white/15 bg-[#0A101D] px-3 py-1.5 text-sm font-semibold text-white focus:border-[#24DDA2] focus:outline-none"
+                    >
+                      {vaults.map((v) => {
+                        const sats = (vaultUtxosById[v.id] ?? []).reduce(
+                          (acc, u) => acc + BigInt(u.value),
+                          0n
+                        );
+                        return (
+                          <option key={v.id} value={v.id} className="bg-[#0C1220] text-white">
+                            {v.label} · {formatSatsToBch(sats, netCfg.ticker)}
+                          </option>
+                        );
+                      })}
+                    </select>
 
-            <div className="flex flex-wrap items-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => setShowUnlockPanel(true)}
-                className="inline-flex items-center gap-2 rounded-xl border border-[#A794FF]/40 bg-[#A794FF]/12 px-4 py-2 text-sm font-medium text-[#C4B5FD] hover:bg-[#A794FF]/20"
-              >
-                <Unlock className="h-4 w-4" />
-                {masterSession ? "Switch / Import" : "Unlock Vault"}
-              </button>
-              {(masterSession || vaults.some((v) => v.hasSecret)) && (
-                <button
-                  type="button"
-                  onClick={() => void handleLockSecrets()}
-                  className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-[#0C1220] px-4 py-2 text-sm font-medium text-[#9EB0CE] hover:text-white"
-                >
-                  <Lock className="h-4 w-4" />
-                  Lock
-                </button>
-              )}
-            </div>
-          </div>
-        )}
+                    {masterSession && (
+                      <button
+                        type="button"
+                        disabled={isDeriving}
+                        onClick={() => void handleDeriveNextVault()}
+                        title="Derive next vault"
+                        className="rounded-xl border border-white/12 bg-[#0A101D] p-2 text-[#24DDA2] hover:border-[#24DDA2]/50 disabled:opacity-50"
+                      >
+                        <Plus className="h-4 w-4" />
+                      </button>
+                    )}
 
-        {/* Main Workspace: Sidebar of Vaults + Active Vault Detail */}
-        {vaults.length > 0 && activeVault && (
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-            {/* Sidebar: Discovered Vaults */}
-            <aside className="space-y-4 lg:col-span-4 xl:col-span-3">
-              <div className="glass-card rounded-2xl p-5">
-                <div className="mb-4 flex items-center justify-between">
-                  <h2 className="font-display text-base font-semibold text-white">
-                    Vaults ({vaults.length})
-                  </h2>
-                  <div className="flex items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => void syncVaultsChainData()}
-                      title="Refresh balances"
-                      className="rounded-xl border border-white/12 p-2 text-[#9EB0CE] hover:text-white"
+                      title="Refresh balance"
+                      className="rounded-xl border border-white/12 bg-[#0A101D] p-2 text-[#9EB0CE] hover:text-white"
                     >
-                      <RefreshCw
-                        className={`h-4 w-4 ${isSyncingVaults ? "animate-spin" : ""}`}
-                      />
+                      <RefreshCw className={`h-4 w-4 ${isSyncingVaults ? "animate-spin" : ""}`} />
                     </button>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium ${
+                        activeVault.hasSecret
+                          ? "bg-[#12C87E]/15 text-[#24DDA2]"
+                          : "bg-white/8 text-[#9EB0CE]"
+                      }`}
+                    >
+                      {activeVault.hasSecret ? (
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                      ) : (
+                        <Lock className="h-3.5 w-3.5" />
+                      )}
+                      {activeVault.hasSecret ? "Unlocked" : "Watch-Only"}
+                    </span>
+
                     <button
                       type="button"
-                      disabled={isDeriving}
-                      onClick={() => void handleDeriveNextVault()}
-                      title="Derive next vault"
-                      className="inline-flex items-center gap-1 rounded-xl bg-[#12C87E]/15 px-3 py-1.5 text-sm font-medium text-[#24DDA2] hover:bg-[#12C87E]/25 disabled:opacity-50"
+                      onClick={handleClickExportBackup}
+                      title={activeVault.hasSecret ? "Export encrypted backup" : "Export public JSON"}
+                      className="rounded-xl border border-white/12 bg-[#0A101D] p-2 text-[#9EB0CE] hover:text-white"
                     >
-                      <Plus className="h-4 w-4" />
-                      New
+                      <Download className="h-4 w-4" />
                     </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowUnlockPanel(true)}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-white/12 bg-[#0A101D] px-3 py-1.5 text-xs font-medium text-[#D3DDF0] hover:text-white"
+                    >
+                      <Unlock className="h-3.5 w-3.5" />
+                      {hasAnySecret ? "Switch" : "Unlock"}
+                    </button>
+
+                    {hasAnySecret && (
+                      <button
+                        type="button"
+                        onClick={() => void handleLockSecrets()}
+                        title="Lock & wipe keys from RAM"
+                        className="rounded-xl border border-white/12 bg-[#0A101D] p-2 text-[#9EB0CE] hover:text-white"
+                      >
+                        <Lock className="h-4 w-4" />
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                <div className="space-y-2.5">
-                  {vaults.map((v) => {
-                    const uList = vaultUtxosById[v.id] ?? [];
-                    const sats = uList.reduce((acc, u) => acc + BigInt(u.value), 0n);
-                    const tokUtxos = uList.filter((u) => u.token_data);
-                    const tokCnt = tokUtxos.length;
-                    const resolvedSymbols = Array.from(
-                      new Set(
-                        tokUtxos
-                          .map((u) => bcmrByCategory[u.token_data!.category.toLowerCase()]?.symbol)
-                          .filter((s): s is string => Boolean(s))
-                      )
-                    );
-                    const isSelected = v.id === activeVault.id;
-                    return (
-                      <button
-                        key={v.id}
-                        type="button"
-                        onClick={() => setActiveVaultId(v.id)}
-                        className={`w-full rounded-xl border p-3.5 text-left transition ${
-                          isSelected
-                            ? "border-[#24DDA2]/70 bg-[#12C87E]/8 ring-1 ring-[#24DDA2]/25"
-                            : "border-white/10 bg-[#0B101B]/70 hover:border-white/25"
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate text-sm font-semibold text-white">
-                            {v.label}
-                          </span>
-                          <span
-                            className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-medium ${
-                              v.hasSecret
-                                ? "bg-[#12C87E]/15 text-[#24DDA2]"
-                                : "bg-white/8 text-[#9EB0CE]"
-                            }`}
-                          >
-                            {v.hasSecret ? "Spendable" : "Watch"}
-                          </span>
-                        </div>
-                        <div className="mt-2 flex items-center justify-between gap-2 text-sm">
-                          <span className="tabular-nums font-mono font-semibold text-[#D3DDF0]">
-                            {formatSatsToBch(sats, netCfg.ticker)}
-                          </span>
-                          {tokCnt > 0 && (
-                            <span className="max-w-[110px] truncate rounded-md bg-[#A794FF]/20 px-2 py-0.5 font-mono text-xs text-[#C4B5FD]">
-                              {resolvedSymbols.length > 0
-                                ? resolvedSymbols.slice(0, 2).join(", ")
-                                : `${tokCnt} tok`}
-                            </span>
-                          )}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </aside>
-
-            {/* Main Vault Workspace */}
-            <section className="space-y-5 lg:col-span-8 xl:col-span-9">
-              {/* Active Vault Summary Card */}
-              <div className="glass-card rounded-2xl p-6">
-                <div className="flex flex-wrap items-start justify-between gap-4">
-                  <div className="min-w-0 space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      <h2 className="font-display text-2xl font-bold text-white">
-                        {activeVault.label}
-                      </h2>
-                      {activeVault.version === "v1-bch" && (
-                        <span className="rounded-full bg-amber-500/15 px-3 py-0.5 text-xs font-semibold text-amber-300">
-                          BCH Only (v1)
-                        </span>
+                {/* Row 2: Balance & Address */}
+                <div className="mt-6">
+                  <div className="tabular-nums font-mono text-3xl font-bold tracking-tight text-white sm:text-4xl">
+                    {formatSatsToBch(activeBchSat, netCfg.ticker)}
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-[#9EB0CE]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(activeVault.tokenCashAddr);
+                        setCopiedActiveAddr(true);
+                        toast.success("Vault address copied");
+                        setTimeout(() => setCopiedActiveAddr(false), 1500);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0A101D] px-2.5 py-1 font-mono text-[#D3DDF0] hover:text-white"
+                    >
+                      {truncateMiddle(activeVault.tokenCashAddr, 18, 10)}
+                      {copiedActiveAddr ? (
+                        <Check className="h-3.5 w-3.5 text-[#24DDA2]" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5 text-[#9EB0CE]" />
                       )}
-                    </div>
+                    </button>
                     <a
                       href={explorerAddressUrl(network, activeVault.cashAddr)}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 font-mono text-sm text-[#9EB0CE] hover:text-[#24DDA2]"
+                      title="View in explorer"
+                      className="inline-flex items-center gap-1 hover:text-[#24DDA2]"
                     >
-                      {truncateMiddle(
-                        activeVault.version === "v2-cashtokens" && activeVault.tokenCashAddr
-                          ? activeVault.tokenCashAddr
-                          : activeVault.cashAddr,
-                        20,
-                        10
-                      )}
-                      <ExternalLink className="h-3.5 w-3.5" />
+                      Explorer <ExternalLink className="h-3 w-3" />
                     </a>
-                  </div>
-
-                  <div className="flex items-center gap-4">
-                    <div className="text-right">
-                      <div className="text-xs font-medium uppercase tracking-wider text-[#9EB0CE]">
-                        Balance
-                      </div>
-                      <div className="tabular-nums font-mono text-2xl font-bold text-[#24DDA2]">
-                        {formatSatsToBch(activeBchSat, netCfg.ticker)}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleClickExportBackup}
-                      title={
-                        activeVault.hasSecret
-                          ? "Export AES-256-GCM encrypted backup"
-                          : "Export watch-only vault JSON"
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-[#0C1220] px-3.5 py-2.5 text-sm font-medium text-[#D3DDF0] transition hover:border-[#24DDA2]/60 hover:text-white"
-                    >
-                      <Download className="h-4 w-4" />
-                      <span className="hidden sm:inline">Backup</span>
-                    </button>
                   </div>
                 </div>
 
-                {/* Resolved BCMR CashToken Holdings Strip */}
+                {/* CashToken Pills (only when vault holds tokens) */}
                 {activeTokenHoldings.length > 0 && (
-                  <div className="mt-5 flex flex-wrap gap-2.5 border-t border-white/10 pt-4">
+                  <div className="mt-4 flex flex-wrap gap-2">
                     {activeTokenHoldings.map((h) => {
                       const meta = bcmrByCategory[h.category];
                       const disp = formatTokenDisplay(h.totalFt, meta);
-                      const nftMeta =
-                        h.firstCommitment !== undefined
-                          ? meta?.nfts[h.firstCommitment]
-                          : undefined;
                       return (
                         <div
                           key={h.category}
-                          title={`Category: ${h.category}${meta?.status === "resolved" ? ` (BCMR · ${meta.decimals} decimals)` : " (Unregistered)"}${meta?.description ? `\n${meta.description}` : ""}`}
-                          className="flex items-center gap-2.5 rounded-xl border border-white/10 bg-[#070B14]/80 px-3.5 py-2 text-sm"
+                          className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-[#0A101D] px-3 py-1.5 text-xs"
                         >
                           <TokenIcon
                             meta={meta}
                             category={h.category}
                             nftCommitment={h.firstCommitment}
-                            size={26}
+                            size={20}
                           />
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              <span className="font-semibold text-white">
-                                {meta?.name || truncateMiddle(h.category, 8, 6)}
-                              </span>
-                              {meta?.symbol && (
-                                <span className="rounded bg-[#12C87E]/15 px-1.5 py-0.5 font-mono text-xs font-semibold text-[#24DDA2]">
-                                  {meta.symbol}
-                                </span>
-                              )}
-                            </div>
-                            <div className="tabular-nums flex flex-wrap items-center gap-2 font-mono text-xs text-[#D3DDF0]">
-                              {h.totalFt > 0n && (
-                                <span className="text-[#24DDA2]">
-                                  {disp.formatted} {disp.symbol}
-                                </span>
-                              )}
-                              {h.nftCount > 0 && (
-                                <span className="text-[#C4B5FD]">
-                                  {h.nftCount} NFT{h.nftCount === 1 ? "" : "s"}
-                                  {nftMeta?.name ? ` · ${nftMeta.name}` : ""}
-                                </span>
-                              )}
-                            </div>
-                          </div>
+                          <span className="font-semibold text-white">
+                            {meta?.symbol || meta?.name || truncateMiddle(h.category, 6, 4)}
+                          </span>
+                          {h.totalFt > 0n && (
+                            <span className="tabular-nums font-mono text-[#24DDA2]">
+                              {disp.formatted}
+                            </span>
+                          )}
+                          {h.nftCount > 0 && (
+                            <span className="font-mono text-[#C4B5FD]">
+                              {h.nftCount} NFT{h.nftCount === 1 ? "" : "s"}
+                            </span>
+                          )}
                         </div>
                       );
                     })}
                   </div>
                 )}
 
-                {/* Workspace Tabs */}
-                <div className="mt-5 flex flex-wrap gap-2 border-t border-white/10 pt-4">
+                {/* Row 3: 4 Clean Tabs */}
+                <div className="mt-6 grid grid-cols-4 gap-1.5 rounded-xl border border-white/10 bg-[#0A101D] p-1">
                   {(
                     [
                       { id: "deposit", label: "Deposit", icon: ArrowDownToLine },
                       { id: "withdraw", label: "Withdraw", icon: ArrowUpFromLine },
-                      {
-                        id: "utxos",
-                        label: `Activity (${activeUtxos.length})`,
-                        icon: History,
-                      },
-                      { id: "script", label: "Script & Proofs", icon: Code2 },
+                      { id: "activity", label: `Activity (${activeUtxos.length})`, icon: History },
+                      { id: "script", label: "Script", icon: Code2 },
                     ] as const
                   ).map((t) => {
                     const Icon = t.icon;
@@ -1468,21 +1233,21 @@ export function SphincsVaultApp() {
                         key={t.id}
                         type="button"
                         onClick={() => setActiveTab(t.id)}
-                        className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition ${
+                        className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-2.5 text-sm font-semibold transition ${
                           activeTab === t.id
-                            ? "bg-[#12C87E]/18 text-[#24DDA2] ring-1 ring-[#24DDA2]/40"
-                            : "bg-[#0C1220] text-[#9EB0CE] hover:text-white"
+                            ? "bg-[#12C87E]/18 text-[#24DDA2]"
+                            : "text-[#9EB0CE] hover:text-white"
                         }`}
                       >
-                        <Icon className="h-4 w-4" />
-                        {t.label}
+                        <Icon className="h-4 w-4 shrink-0" />
+                        <span className="truncate">{t.label}</span>
                       </button>
                     );
                   })}
                 </div>
               </div>
 
-              {/* Tab Content */}
+              {/* Active Tab Panel */}
               {activeTab === "deposit" && (
                 <DepositTab
                   vault={activeVault}
@@ -1510,28 +1275,55 @@ export function SphincsVaultApp() {
                   onBroadcast={handleBroadcastVaultSpend}
                   onCoSignFeeSponsor={handleCoSignFeeSponsor}
                   onOpenConnectModal={() => setConnectModalOpen(true)}
+                  onRequestUnlock={() => setShowUnlockPanel(true)}
                 />
               )}
 
-              {activeTab === "utxos" && (
-                <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-                  <div className="glass-card rounded-2xl p-6">
-                    <h3 className="font-display mb-4 text-lg font-semibold text-white">
-                      Unspent Outputs ({activeUtxos.length})
-                    </h3>
-                    {activeUtxos.length === 0 ? (
+              {activeTab === "activity" && (
+                <div className="glass-card rounded-2xl p-6">
+                  <div className="mb-4 inline-flex rounded-xl border border-white/12 bg-[#0A101D] p-1 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setActivitySubTab("utxos")}
+                      className={`rounded-lg px-3 py-1.5 font-semibold ${
+                        activitySubTab === "utxos"
+                          ? "bg-[#12C87E]/18 text-[#24DDA2]"
+                          : "text-[#9EB0CE] hover:text-white"
+                      }`}
+                    >
+                      UTXOs ({activeUtxos.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActivitySubTab("txs")}
+                      className={`rounded-lg px-3 py-1.5 font-semibold ${
+                        activitySubTab === "txs"
+                          ? "bg-[#12C87E]/18 text-[#24DDA2]"
+                          : "text-[#9EB0CE] hover:text-white"
+                      }`}
+                    >
+                      Transactions ({activeHistory.length})
+                    </button>
+                  </div>
+
+                  {activitySubTab === "utxos" ? (
+                    activeUtxos.length === 0 ? (
                       <p className="text-sm text-[#9EB0CE]">No unspent outputs in this vault.</p>
                     ) : (
-                      <div className="space-y-3">
+                      <div className="space-y-2.5">
                         {activeUtxos.map((u) => {
                           const td = u.token_data;
                           const ascii = td?.nft?.commitment
                             ? hexToAsciiPreview(td.nft.commitment)
                             : null;
+                          const cat = td?.category.toLowerCase();
+                          const meta = cat ? bcmrByCategory[cat] : undefined;
+                          const disp = td ? formatTokenDisplay(td.amount || "0", meta) : null;
+                          const comm = (td?.nft?.commitment || "").toLowerCase();
                           return (
                             <div
                               key={`${u.tx_hash}:${u.tx_pos}`}
-                              className="rounded-xl border border-white/10 bg-[#0B101B] p-4 text-sm"
+                              className="rounded-xl border border-white/10 bg-[#0A101D] p-4 text-sm"
                             >
                               <div className="flex items-center justify-between gap-2">
                                 <a
@@ -1544,105 +1336,66 @@ export function SphincsVaultApp() {
                                   <ExternalLink className="h-3.5 w-3.5" />
                                 </a>
                                 <span className="tabular-nums font-mono font-semibold text-[#24DDA2]">
-                                  {u.value.toLocaleString()} sats
+                                  {u.value.toLocaleString()} sat
                                 </span>
                               </div>
-                              <div className="mt-1 text-xs text-[#9EB0CE]">
-                                {u.height > 0
-                                  ? `Block #${u.height.toLocaleString()}`
-                                  : "Mempool (unconfirmed)"}
-                              </div>
-                              {td && (() => {
-                                const cat = td.category.toLowerCase();
-                                const meta = bcmrByCategory[cat];
-                                const disp = formatTokenDisplay(td.amount || "0", meta);
-                                const comm = (td.nft?.commitment || "").toLowerCase();
-                                const nftMeta = td.nft ? meta?.nfts[comm] : undefined;
-                                return (
-                                  <div className="mt-3 rounded-xl border border-[#A794FF]/30 bg-[#A794FF]/10 p-3 text-sm">
-                                    <div className="flex items-center gap-2.5">
-                                      <TokenIcon
-                                        meta={meta}
-                                        category={cat}
-                                        nftCommitment={td.nft ? comm : undefined}
-                                        size={26}
-                                      />
-                                      <div className="min-w-0 flex-1">
-                                        <div className="flex flex-wrap items-center gap-2">
-                                          <span className="font-semibold text-white">
-                                            {meta?.name || "Unregistered Token"}
-                                          </span>
-                                          {meta?.symbol && (
-                                            <span className="rounded bg-[#12C87E]/15 px-1.5 py-0.5 font-mono text-xs text-[#24DDA2]">
-                                              {meta.symbol}
-                                            </span>
-                                          )}
-                                        </div>
-                                        <div className="font-mono text-xs text-[#9EB0CE]">
-                                          {truncateMiddle(td.category, 12, 8)}
-                                        </div>
-                                      </div>
-                                    </div>
-                                    {BigInt(td.amount || "0") > 0n && (
-                                      <div className="tabular-nums mt-2 font-mono text-sm text-[#24DDA2]">
-                                        {disp.formatted} {disp.symbol}
-                                      </div>
-                                    )}
-                                    {td.nft && (
-                                      <div className="mt-1.5 font-mono text-xs text-[#C4B5FD]">
-                                        {nftMeta?.name ? (
-                                          <span className="mr-1.5 font-sans font-semibold text-white">
-                                            {nftMeta.name}
-                                          </span>
-                                        ) : null}
-                                        NFT ({td.nft.capability}):{" "}
-                                        {ascii ? `"${ascii}"` : td.nft.commitment || "(empty)"}
-                                      </div>
-                                    )}
-                                  </div>
-                                );
-                              })()}
+                              {td && cat && disp && (
+                                <div className="mt-2.5 flex items-center gap-2.5 border-t border-white/10 pt-2.5 text-xs">
+                                  <TokenIcon
+                                    meta={meta}
+                                    category={cat}
+                                    nftCommitment={td.nft ? comm : undefined}
+                                    size={22}
+                                  />
+                                  <span className="font-semibold text-white">
+                                    {meta?.name || truncateMiddle(td.category, 8, 6)}
+                                  </span>
+                                  {BigInt(td.amount || "0") > 0n && (
+                                    <span className="tabular-nums font-mono text-[#24DDA2]">
+                                      {disp.formatted} {disp.symbol}
+                                    </span>
+                                  )}
+                                  {td.nft && (
+                                    <span className="font-mono text-[#C4B5FD]">
+                                      {td.nft.capability} NFT{ascii ? ` "${ascii}"` : ""}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                             </div>
                           );
                         })}
                       </div>
-                    )}
-                  </div>
-
-                  <div className="glass-card rounded-2xl p-6">
-                    <h3 className="font-display mb-4 text-lg font-semibold text-white">
-                      Transactions ({activeHistory.length})
-                    </h3>
-                    {activeHistory.length === 0 ? (
-                      <p className="text-sm text-[#9EB0CE]">No transactions recorded yet.</p>
-                    ) : (
-                      <div className="space-y-2.5">
-                        {activeHistory.map((h) => (
-                          <div
-                            key={`${h.tx_hash}:${h.height}`}
-                            className="flex items-center justify-between rounded-xl border border-white/10 bg-[#0B101B] px-4 py-3 text-sm"
+                    )
+                  ) : activeHistory.length === 0 ? (
+                    <p className="text-sm text-[#9EB0CE]">No transactions recorded yet.</p>
+                  ) : (
+                    <div className="space-y-2">
+                      {activeHistory.map((h) => (
+                        <div
+                          key={`${h.tx_hash}:${h.height}`}
+                          className="flex items-center justify-between rounded-xl border border-white/10 bg-[#0A101D] px-4 py-3 text-sm"
+                        >
+                          <a
+                            href={explorerTxUrl(network, h.tx_hash)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 font-mono text-sm text-[#D3DDF0] hover:text-[#24DDA2]"
                           >
-                            <a
-                              href={explorerTxUrl(network, h.tx_hash)}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1.5 font-mono text-sm text-[#D3DDF0] hover:text-[#24DDA2]"
-                            >
-                              {truncateMiddle(h.tx_hash, 14, 10)}
-                              <ExternalLink className="h-3.5 w-3.5" />
-                            </a>
-                            <span
-                              className={`tabular-nums font-mono text-xs ${
-                                h.height > 0 ? "text-[#24DDA2]" : "text-amber-300"
-                              }`}
-                            >
-                              {h.height > 0 ? `#${h.height.toLocaleString()}` : "Mempool"}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
+                            {truncateMiddle(h.tx_hash, 14, 10)}
+                            <ExternalLink className="h-3.5 w-3.5" />
+                          </a>
+                          <span
+                            className={`tabular-nums font-mono text-xs ${
+                              h.height > 0 ? "text-[#24DDA2]" : "text-amber-300"
+                            }`}
+                          >
+                            {h.height > 0 ? `#${h.height.toLocaleString()}` : "Mempool"}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1653,22 +1406,16 @@ export function SphincsVaultApp() {
                   getTransport={getTransport}
                 />
               )}
-            </section>
-          </div>
+            </>
+          )
         )}
       </main>
 
       {/* Minimal Footer */}
-      <footer className="relative z-10 mt-10 border-t border-white/10 bg-[#070B14]/80">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 px-5 py-4 text-sm text-[#9EB0CE]">
-          <div className="flex items-center gap-2">
-            <span className="font-display font-semibold text-white">SphincsVault</span>
-            <span className="text-white/20">·</span>
-            <span>FIPS 205 SLH-DSA-128s</span>
-            <span className="text-white/20">·</span>
-            <span className="text-[#24DDA2]">Zero secp256k1</span>
-          </div>
-          <span className="font-mono text-xs text-[#9EB0CE]">sphincsvault.cash</span>
+      <footer className="relative z-10 mt-8 border-t border-white/10 bg-[#070B14]/80">
+        <div className="mx-auto flex max-w-4xl items-center justify-between gap-2 px-4 py-4 text-xs text-[#9EB0CE] sm:px-6">
+          <span>SphincsVault · FIPS 205 SLH-DSA-128s · Zero secp256k1</span>
+          <span className="font-mono">sphincsvault.cash</span>
         </div>
       </footer>
 
@@ -1679,7 +1426,7 @@ export function SphincsVaultApp() {
             <div className="mb-4 flex items-center justify-between">
               <h3 className="font-display flex items-center gap-2 text-lg font-semibold text-white">
                 <Lock className="h-5 w-5 text-[#24DDA2]" />
-                Encrypted Vault Backup
+                Encrypted Backup
               </h3>
               <button
                 type="button"
@@ -1694,8 +1441,8 @@ export function SphincsVaultApp() {
               </button>
             </div>
             <p className="mb-4 text-sm text-[#9EB0CE]">
-              Encrypts <strong className="text-white">{activeVault.label}</strong>&apos;s secret key
-              locally with AES-256-GCM before downloading. Plaintext keys never leave the worker.
+              Encrypts <strong className="text-white">{activeVault.label}</strong> with AES-256-GCM
+              inside the worker before download.
             </p>
             <div className="space-y-3">
               <input
@@ -1703,7 +1450,7 @@ export function SphincsVaultApp() {
                 value={backupPass}
                 onChange={(e) => setBackupPass(e.target.value)}
                 autoComplete="off"
-                placeholder="Backup passphrase (min 8 characters)"
+                placeholder="Backup passphrase (min 8 chars)"
                 className="w-full rounded-xl border border-white/15 bg-[#070B14] px-4 py-3 font-mono text-sm text-white focus:border-[#24DDA2] focus:outline-none"
               />
               <input
@@ -1711,14 +1458,14 @@ export function SphincsVaultApp() {
                 value={backupConfirmPass}
                 onChange={(e) => setBackupConfirmPass(e.target.value)}
                 autoComplete="off"
-                placeholder="Confirm backup passphrase"
+                placeholder="Confirm passphrase"
                 className="w-full rounded-xl border border-white/15 bg-[#070B14] px-4 py-3 font-mono text-sm text-white focus:border-[#24DDA2] focus:outline-none"
               />
               <button
                 type="button"
                 disabled={exportingBackup}
                 onClick={() => void handleExportEncryptedBackup()}
-                className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#12C87E] px-4 py-3 text-base font-semibold text-[#070B14] hover:bg-[#24DDA2] disabled:opacity-60"
+                className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#12C87E] px-4 py-3 text-sm font-semibold text-[#070B14] hover:bg-[#24DDA2] disabled:opacity-60"
               >
                 <Download className="h-4 w-4" />
                 {exportingBackup ? "Encrypting…" : "Download Encrypted Backup"}
@@ -1728,10 +1475,7 @@ export function SphincsVaultApp() {
         </div>
       )}
 
-      <WalletConnectModal
-        open={connectModalOpen}
-        onClose={() => setConnectModalOpen(false)}
-      />
+      <WalletConnectModal open={connectModalOpen} onClose={() => setConnectModalOpen(false)} />
     </div>
   );
 }

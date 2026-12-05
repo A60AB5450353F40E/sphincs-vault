@@ -27,11 +27,9 @@ A pure-TypeScript Next.js 15 dApp for creating, discovering, funding, and spendi
   - **Wallet-Anchored + Quantum Passphrase:** Double-sign determinism check via `bch_signMessage` + `scrypt(N=32768)` with ≥100-bit conservative entropy threshold + passphrase confirmation + gap-limit scan up to index 256 (supports custom/private Fulcrum WSS nodes).
   - **Standalone 12-Word PQ Seed** (128-bit Bitcoin-style BIP-39, also accepts 24-word seeds; zero `secp256k1` dependency).
 
-## Live BCH Mainnet Proofs
+## Live BCH Mainnet Proof
 
-- **v1 Plain BCH Spend (confirmed in block `#980,254`):**
-  `a6991db9220eeb1c5aabd037c607d2e7973efe67a995298bd1d0b3783f023ce5`
-- **v2 CashTokens + `SIGHASH_UTXOS` (`0x61`) Spend (Mutable NFT + 64-bit `2,100,000,000,000,000` FT):**
+- **CashTokens + `SIGHASH_UTXOS` (`0x61`) Spend (Mutable NFT + 64-bit `2,100,000,000,000,000` FT):**
   `6302dd40acf9af4ead81d75f8042e878c9670d0bc65c6b5930f5e78e3321cf86`
 
 ## Commands

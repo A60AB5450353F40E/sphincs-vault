@@ -395,6 +395,9 @@ self.onmessage = async (event: MessageEvent<VaultWorkerRequest>) => {
         stage: "Decrypting AES-256-GCM vault backup (scrypt N=32768)…",
         fraction: 0.25,
       });
+      if (req.backup.version !== "v2-cashtokens") {
+        throw new Error("Legacy v1 vault backups are no longer supported in this app.");
+      }
       if (req.backup.network !== req.expectedNetwork) {
         throw new Error(
           `Backup belongs to "${req.backup.network}", but active network is "${req.expectedNetwork}". Switch networks first.`

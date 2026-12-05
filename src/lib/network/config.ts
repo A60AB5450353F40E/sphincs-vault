@@ -86,18 +86,10 @@ export function explorerAddressUrl(network: BchNetworkId, address: string): stri
   return `${BCH_NETWORKS[network].explorerAddressBase}${address}`;
 }
 
-/** Real BCH Mainnet pure-BCH-Script SPHINCS+ proofs already broadcast & confirmed. */
+/** Live BCH Mainnet pure-BCH-Script SPHINCS+ CashTokens proof. */
 export const MAINNET_PROOFS = {
-  v1Bch: {
-    label: "v1 Plain BCH Spend (Block #980,254)",
-    pubkey32Hex: "607fee33b3ba6e8bf1076078431ddeb1c6b14b98e72d8e22670ce516cdfe4640",
-    p2sh32Addr: "bitcoincash:p0df6q3q2jvd4ye97fz234enm3004zrjvldvjffdjjtwgk37pmusufhw4dt5l",
-    fundingTxid: "f91e6259ef1855ec6e66a9a17edae9931a759b4fe4d9e0db9095459a44603064",
-    spendTxid: "a6991db9220eeb1c5aabd037c607d2e7973efe67a995298bd1d0b3783f023ce5",
-    version: "v1-bch" as const,
-  },
   v2CashTokens: {
-    label: "v2 CashTokens + SIGHASH_UTXOS Spend",
+    label: "Live Mainnet Proof",
     pubkey32Hex: "e76a8e57b1238d95213301c78c089c0e53558c9f0cbb937df0ccfdda6739ef4a",
     p2sh32TokenAddr: "bitcoincash:rdv2knkkr23unt3gp0eefr55rtwceeuyd0x0le0yuk987v0j94kwu2h85wsxs",
     fundingTxid: "b55a54690eb22a0d7190ea1fb56209175a56db37b6d9e266729b4093e59fa39b",

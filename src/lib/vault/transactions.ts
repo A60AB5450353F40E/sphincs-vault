@@ -252,10 +252,6 @@ export function buildAndSignVaultSpend(
   const feeRate = Math.max(1.05, req.feeRateSatPerByte);
 
   const inputTokenUtxos = req.utxos.filter((u) => u.token);
-  const hasV1Input = req.utxos.some((u) => u.version === "v1-bch");
-  if (hasV1Input && (inputTokenUtxos.length > 0 || req.tokenTransfer)) {
-    throw new Error("v1-bch vault script explicitly rejects CashTokens; use a v2-cashtokens vault");
-  }
 
   // Recipient token(s) (if transferring CashTokens).
   // Security: NEVER combine fungible tokens (amount > 0) with an empty-commitment immutable NFT
@@ -701,12 +697,12 @@ export function buildAndSignVaultSpend(
     const redeemScript = hexToBytes(u.redeemScriptHex);
     const seckey = hexToBytes(u.seckeyHex);
     const pubkey32 = hexToBytes(u.pubkey32Hex);
-    const sighashType = u.version === "v2-cashtokens" ? 0x61 : 0x41;
+    const sighashType = 0x61;
 
     const preimage = generateSigningSerializationBch(
       {
         inputIndex: i,
-        sourceOutputs: u.version === "v2-cashtokens" ? sighashSourceOutputs : sourceOutputs,
+        sourceOutputs: sighashSourceOutputs,
         transaction: tx,
       },
       {

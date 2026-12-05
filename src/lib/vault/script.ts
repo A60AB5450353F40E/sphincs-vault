@@ -1,15 +1,12 @@
 /**
  * Pure Bitcoin Cash Script (May 2026 Upgrade 12 VM) compiler for:
  *   - FIPS 205 SLH-DSA-SHA2-128s (SPHINCS+) signature verification
- *   - v2-cashtokens: Full CashTokens + BIP-143 SIGHASH_ALL|SIGHASH_UTXOS|SIGHASH_FORKID (0x61)
- *     P2SH32 redeemScript (1,412 B; 9,274 B scriptSig; zero secp256k1!)
- *   - v1-bch: Non-token BIP-143 SIGHASH_ALL|SIGHASH_FORKID (0x41)
- *     P2SH32 redeemScript (1,243 B; 9,105 B scriptSig; zero secp256k1!)
+ *   - Full CashTokens + BIP-143 SIGHASH_ALL|SIGHASH_UTXOS|SIGHASH_FORKID (0x61)
+ *     P2SH32 redeemScript (1,412 B; 9,274 B scriptSig; zero secp256k1)
  *   - Standalone SLH-DSA-SHA2-128s CHECKDATASIG verifier (1,052 B)
  *
- * Byte-for-byte identical to the scripts proven on BCH Mainnet blocks #980,254+:
- *   - v1 BCH spend:        a6991db9220eeb1c5aabd037c607d2e7973efe67a995298bd1d0b3783f023ce5
- *   - v2 CashTokens spend: 6302dd40acf9af4ead81d75f8042e878c9670d0bc65c6b5930f5e78e3321cf86
+ * Byte-for-byte identical to the live BCH Mainnet proof:
+ *   - CashTokens spend: 6302dd40acf9af4ead81d75f8042e878c9670d0bc65c6b5930f5e78e3321cf86
  */
 
 import { bytesToHex, concatBytes } from "../crypto/bytes";
@@ -21,7 +18,7 @@ import {
   lockingScriptToElectrumScripthash,
 } from "../bch/cashaddr";
 
-export type VaultScriptVersion = "v2-cashtokens" | "v1-bch";
+export type VaultScriptVersion = "v2-cashtokens";
 
 export const OP_0 = 0x00;
 export const OP_PUSHDATA1 = 0x4c;
@@ -564,17 +561,6 @@ function buildFnU32Le(): ScriptBuilder {
   return new ScriptBuilder().num(5).op(OP_NUM2BIN).num(4).op(OP_SPLIT, OP_DROP);
 }
 
-function buildFnCsize16(): ScriptBuilder {
-  const s = new ScriptBuilder();
-  s.op(OP_DUP).num(253).op(OP_LESSTHAN, OP_IF);
-  s.num(2).op(OP_NUM2BIN).num(1).op(OP_SPLIT, OP_DROP);
-  s.op(OP_ELSE);
-  s.num(3).op(OP_NUM2BIN).num(2).op(OP_SPLIT, OP_DROP);
-  s.data(Uint8Array.of(0xfd)).op(OP_SWAP, OP_CAT);
-  s.op(OP_ENDIF);
-  return s;
-}
-
 function buildFnCsize64(): ScriptBuilder {
   const s = new ScriptBuilder();
   s.op(OP_DUP).num(253).op(OP_LESSTHAN, OP_IF);
@@ -638,52 +624,6 @@ function buildFnSerTxOut(): ScriptBuilder {
   s.op(OP_SIZE).invoke(FN_CSIZE, "CSIZE");
   s.op(OP_SWAP, OP_CAT);
   s.op(OP_SWAP).num(8).op(OP_NUM2BIN, OP_SWAP, OP_CAT);
-  return s;
-}
-
-function buildBip143SighashV1(): ScriptBuilder {
-  const s = new ScriptBuilder();
-  s.comment("=== BIP-143 SIGHASH_ALL|FORKID (0x41, non-token) ===");
-  s.data(new Uint8Array(0)).data(new Uint8Array(0)).num(0);
-  s.op(OP_BEGIN);
-  s.op(OP_DUP, OP_OUTPOINTTXHASH);
-  s.op(OP_OVER, OP_OUTPOINTINDEX).invoke(FN_U32LE, "U32LE").op(OP_CAT);
-  s.num(3).op(OP_ROLL, OP_SWAP, OP_CAT);
-  s.op(OP_OVER, OP_INPUTSEQUENCENUMBER).invoke(FN_U32LE, "U32LE");
-  s.num(3).op(OP_ROLL, OP_SWAP, OP_CAT);
-  s.op(OP_ROT, OP_1ADD);
-  s.op(OP_DUP, OP_TXINPUTCOUNT, OP_NUMEQUAL);
-  s.op(OP_UNTIL);
-  s.op(OP_DROP);
-  s.op(OP_HASH256, OP_SWAP, OP_HASH256, OP_SWAP);
-
-  s.data(new Uint8Array(0)).num(0);
-  s.op(OP_BEGIN);
-  s.op(OP_DUP, OP_OUTPUTTOKENCATEGORY, OP_NOT, OP_VERIFY);
-  s.op(OP_DUP, OP_OUTPUTVALUE).num(8).op(OP_NUM2BIN);
-  s.op(OP_OVER, OP_OUTPUTBYTECODE);
-  s.op(OP_SIZE).invoke(FN_CSIZE, "CSIZE").op(OP_SWAP, OP_CAT);
-  s.op(OP_CAT);
-  s.op(OP_ROT, OP_SWAP, OP_CAT);
-  s.op(OP_SWAP, OP_1ADD);
-  s.op(OP_DUP, OP_TXOUTPUTCOUNT, OP_NUMEQUAL);
-  s.op(OP_UNTIL);
-  s.op(OP_DROP, OP_HASH256);
-
-  s.op(OP_INPUTINDEX, OP_UTXOTOKENCATEGORY, OP_NOT, OP_VERIFY);
-
-  s.op(OP_TXVERSION).invoke(FN_U32LE, "U32LE");
-  s.num(3).op(OP_ROLL, OP_CAT);
-  s.num(2).op(OP_ROLL, OP_CAT);
-  s.op(OP_INPUTINDEX, OP_OUTPOINTTXHASH, OP_CAT);
-  s.op(OP_INPUTINDEX, OP_OUTPOINTINDEX).invoke(FN_U32LE, "U32LE").op(OP_CAT);
-  s.op(OP_ACTIVEBYTECODE, OP_SIZE).invoke(FN_CSIZE, "CSIZE").op(OP_SWAP, OP_CAT, OP_CAT);
-  s.op(OP_INPUTINDEX, OP_UTXOVALUE).num(8).op(OP_NUM2BIN, OP_CAT);
-  s.op(OP_INPUTINDEX, OP_INPUTSEQUENCENUMBER).invoke(FN_U32LE, "U32LE").op(OP_CAT);
-  s.op(OP_SWAP, OP_CAT);
-  s.op(OP_TXLOCKTIME).invoke(FN_U32LE, "U32LE").op(OP_CAT);
-  s.data(Uint8Array.of(0x41, 0x00, 0x00, 0x00)).op(OP_CAT);
-  s.op(OP_HASH256);
   return s;
 }
 
@@ -760,7 +700,7 @@ export function buildSlhDsaCheckDataSigScript(): ScriptBuilder {
 
 export function buildVaultRedeemScript(
   pubkey32: Uint8Array,
-  version: VaultScriptVersion = "v2-cashtokens"
+  _version: VaultScriptVersion = "v2-cashtokens"
 ): ScriptBuilder {
   if (pubkey32.length !== 32) {
     throw new Error(`SLH-DSA-SHA2-128s public key must be 32 bytes, got ${pubkey32.length}`);
@@ -770,17 +710,11 @@ export function buildVaultRedeemScript(
   s.defineFn(FN_MERKLE, buildFnMerkle(), "MERKLE");
   s.defineFn(FN_WOTS, buildFnWots(), "WOTS");
   s.defineFn(FN_U32LE, buildFnU32Le(), "U32LE");
-  if (version === "v2-cashtokens") {
-    s.defineFn(FN_CSIZE, buildFnCsize64(), "CSIZE64");
-    s.defineFn(FN_TOKPREFIX, buildFnTokPrefix(), "TOKPREFIX");
-    s.defineFn(FN_SER_TXOUT, buildFnSerTxOut(), "SER_TXOUT");
-    s.data(pubkey32, "SLHDSA_PK32");
-    s.raw(buildBip143SighashCashTokens());
-  } else {
-    s.defineFn(FN_CSIZE, buildFnCsize16(), "CSIZE");
-    s.data(pubkey32, "SLHDSA_PK32");
-    s.raw(buildBip143SighashV1());
-  }
+  s.defineFn(FN_CSIZE, buildFnCsize64(), "CSIZE64");
+  s.defineFn(FN_TOKPREFIX, buildFnTokPrefix(), "TOKPREFIX");
+  s.defineFn(FN_SER_TXOUT, buildFnSerTxOut(), "SER_TXOUT");
+  s.data(pubkey32, "SLHDSA_PK32");
+  s.raw(buildBip143SighashCashTokens());
   s.raw(buildSlhDsaVerifyBody());
   return s;
 }
@@ -831,7 +765,7 @@ export function compileVaultContract(
     cashAddr,
     tokenCashAddr,
     electrumScripthash,
-    sighashType: version === "v2-cashtokens" ? 0x61 : 0x41,
+    sighashType: 0x61,
     expectedScriptSigBytes,
   };
 }

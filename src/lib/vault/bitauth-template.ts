@@ -1,6 +1,6 @@
 /**
  * Annotated Bitauth IDE WalletTemplate (`wallet-template-v0`) builder for SphincsVault's
- * deployed `v2-cashtokens` (1,412 B) and `v1-bch` (1,243 B) P2SH32 redeemScripts.
+ * 1,412-byte CashTokens + SIGHASH_UTXOS (0x61) P2SH32 redeemScript.
  *
  * Zero WASM / zero `@bitauth/libauth` runtime imports so UI routes (`/`) stay lean;
  * exact byte-for-byte equivalence against `compileVaultContract()` is verified in
@@ -223,7 +223,7 @@ const FN_LE4_ASM = `// Fn 18 (0x12): Encode unsigned integer as 4-byte little-en
 <5> OP_NUM2BIN
 <4> OP_SPLIT OP_DROP`;
 
-const FN_VARINT_V2_ASM = `// Fn 19 (0x13): Encode non-negative integer as Bitcoin CompactSize (VarInt, up to 64-bit)
+const FN_VARINT_ASM = `// Fn 19 (0x13): Encode non-negative integer as Bitcoin CompactSize (VarInt, up to 64-bit)
 OP_DUP <253> OP_LESSTHAN
 OP_IF
   <2> OP_NUM2BIN <1> OP_SPLIT OP_DROP
@@ -242,15 +242,6 @@ OP_ELSE
       <0xff> OP_SWAP OP_CAT
     OP_ENDIF
   OP_ENDIF
-OP_ENDIF`;
-
-const FN_VARINT_V1_ASM = `// Fn 19 (0x13): Encode non-negative integer as Bitcoin CompactSize (up to 16-bit)
-OP_DUP <253> OP_LESSTHAN
-OP_IF
-  <2> OP_NUM2BIN <1> OP_SPLIT OP_DROP
-OP_ELSE
-  <3> OP_NUM2BIN <2> OP_SPLIT OP_DROP
-  <0xfd> OP_SWAP OP_CAT
 OP_ENDIF`;
 
 const FN_TOKEN_PREFIX_ASM = `// Fn 20 (0x14): Serialize CashTokens PREFIX_TOKEN (0xef)
@@ -376,54 +367,6 @@ OP_SWAP OP_CAT                                         // || hashOutputs
 OP_TXLOCKTIME <18> OP_INVOKE OP_CAT                    // || LE4(nLockTime)
 <0x61000000> OP_CAT                                    // || sighash type 0x61
 OP_HASH256                                             // M = HASH256(preimage)`;
-
-const SIGHASH_V1_ASM = `// ============================================================================
-// 4. Reconstruct BCH Sighash 0x41 (SIGHASH_ALL | SIGHASH_FORKID, non-token)
-// ============================================================================
-// 4a. Accumulate all inputs -> hashPrevouts, hashSequence
-<0> <0> <0>  // [prevouts='', sequences='', i=0]
-OP_BEGIN
-  OP_DUP OP_OUTPOINTTXHASH
-  OP_OVER OP_OUTPOINTINDEX <18> OP_INVOKE OP_CAT
-  <3> OP_ROLL OP_SWAP OP_CAT
-  OP_OVER OP_INPUTSEQUENCENUMBER <18> OP_INVOKE
-  <3> OP_ROLL OP_SWAP OP_CAT
-  OP_ROT OP_1ADD
-  OP_DUP OP_TXINPUTCOUNT OP_NUMEQUAL
-OP_UNTIL
-OP_DROP
-OP_HASH256 OP_SWAP OP_HASH256 OP_SWAP
-
-// 4b. Accumulate all outputs (enforcing zero tokens) -> hashOutputs
-<0> <0>
-OP_BEGIN
-  OP_DUP OP_OUTPUTTOKENCATEGORY OP_NOT OP_VERIFY
-  OP_DUP OP_OUTPUTVALUE <8> OP_NUM2BIN
-  OP_OVER OP_OUTPUTBYTECODE
-  OP_SIZE <19> OP_INVOKE OP_SWAP OP_CAT
-  OP_CAT
-  OP_ROT OP_SWAP OP_CAT
-  OP_SWAP OP_1ADD
-  OP_DUP OP_TXOUTPUTCOUNT OP_NUMEQUAL
-OP_UNTIL
-OP_DROP OP_HASH256
-
-// Enforce non-token spent UTXO
-OP_INPUTINDEX OP_UTXOTOKENCATEGORY OP_NOT OP_VERIFY
-
-// 4c. Assemble full preimage and double-SHA256 -> 32-byte message M
-OP_TXVERSION <18> OP_INVOKE
-<3> OP_ROLL OP_CAT
-<2> OP_ROLL OP_CAT
-OP_INPUTINDEX OP_OUTPOINTTXHASH OP_CAT
-OP_INPUTINDEX OP_OUTPOINTINDEX <18> OP_INVOKE OP_CAT
-OP_ACTIVEBYTECODE OP_SIZE <19> OP_INVOKE OP_SWAP OP_CAT OP_CAT
-OP_INPUTINDEX OP_UTXOVALUE <8> OP_NUM2BIN OP_CAT
-OP_INPUTINDEX OP_INPUTSEQUENCENUMBER <18> OP_INVOKE OP_CAT
-OP_SWAP OP_CAT
-OP_TXLOCKTIME <18> OP_INVOKE OP_CAT
-<0x41000000> OP_CAT
-OP_HASH256`;
 
 const SLHDSA_VERIFY_BODY_ASM = `// ============================================================================
 // 5. Parse Public Key & 7,856-byte Signature, Compute H_msg (m = 30 bytes)
@@ -572,7 +515,7 @@ OP_EQUAL`;
  */
 export function buildVaultBitauthTemplate(params: {
   pubkey32Hex: string;
-  version: VaultScriptVersion;
+  version?: VaultScriptVersion;
   label?: string;
 }): BitauthWalletTemplate {
   const pkHex = params.pubkey32Hex.trim().toLowerCase().replace(/^0x/i, "");
@@ -580,28 +523,17 @@ export function buildVaultBitauthTemplate(params: {
     throw new Error("Expected 32-byte (64-hex) SLH-DSA-SHA2-128s public key");
   }
 
-  const isV2 = params.version === "v2-cashtokens";
-  const fnDefs = isV2
-    ? [
-        "// ============================================================================",
-        "// 2. Register SLH-DSA & BCH Sighash Subroutines (Functions 16..21)",
-        "// ============================================================================",
-        "<fn_merkle>        <16> OP_DEFINE",
-        "<fn_wots_pk>       <17> OP_DEFINE",
-        "<fn_le4>           <18> OP_DEFINE",
-        "<fn_varint>        <19> OP_DEFINE",
-        "<fn_token_prefix>  <20> OP_DEFINE",
-        "<fn_serialize_out> <21> OP_DEFINE",
-      ].join("\n")
-    : [
-        "// ============================================================================",
-        "// 2. Register SLH-DSA & BCH Sighash Subroutines (Functions 16..19)",
-        "// ============================================================================",
-        "<fn_merkle> <16> OP_DEFINE",
-        "<fn_wots_pk> <17> OP_DEFINE",
-        "<fn_le4> <18> OP_DEFINE",
-        "<fn_varint> <19> OP_DEFINE",
-      ].join("\n");
+  const fnDefs = [
+    "// ============================================================================",
+    "// 2. Register SLH-DSA & BCH Sighash Subroutines (Functions 16..21)",
+    "// ============================================================================",
+    "<fn_merkle>        <16> OP_DEFINE",
+    "<fn_wots_pk>       <17> OP_DEFINE",
+    "<fn_le4>           <18> OP_DEFINE",
+    "<fn_varint>        <19> OP_DEFINE",
+    "<fn_token_prefix>  <20> OP_DEFINE",
+    "<fn_serialize_out> <21> OP_DEFINE",
+  ].join("\n");
 
   const pkSection = [
     "// ============================================================================",
@@ -617,17 +549,17 @@ export function buildVaultBitauthTemplate(params: {
     "",
     pkSection,
     "",
-    isV2 ? SIGHASH_V2_ASM : SIGHASH_V1_ASM,
+    SIGHASH_V2_ASM,
     "",
     SLHDSA_VERIFY_BODY_ASM,
   ].join("\n");
 
-  const isMainnetProof2 = isV2 && pkHex === MAINNET_PROOFS.v2CashTokens.pubkey32Hex;
+  const isMainnetProof = pkHex === MAINNET_PROOFS.v2CashTokens.pubkey32Hex;
 
-  const scenarios: BitauthWalletTemplate["scenarios"] = isMainnetProof2
+  const scenarios: BitauthWalletTemplate["scenarios"] = isMainnetProof
     ? {
         debug_tx_input_0: {
-          name: "Mainnet Proof #2 (Input 0)",
+          name: "Mainnet Proof (Input 0)",
           description: `Live BCH Mainnet CashTokens spend ${MAINNET_PROOFS.v2CashTokens.spendTxid}`,
           transaction: {
             version: 2,
@@ -645,7 +577,7 @@ export function buildVaultBitauthTemplate(params: {
                 valueSatoshis: 8500,
                 token: {
                   amount: "2100000000000000",
-                  category: MAINNET_PROOFS.v1Bch.spendTxid,
+                  category: MAINNET_PROOFS.v2CashTokens.category,
                   nft: {
                     capability: "mutable",
                     commitment: "50512d5350454e542d534c482d4453412d31323873",
@@ -666,7 +598,7 @@ export function buildVaultBitauthTemplate(params: {
               valueSatoshis: 20000,
               token: {
                 amount: "2100000000000000",
-                category: MAINNET_PROOFS.v1Bch.spendTxid,
+                category: MAINNET_PROOFS.v2CashTokens.category,
                 nft: {
                   capability: "mutable",
                   commitment: "535048494e43532b207631",
@@ -679,7 +611,7 @@ export function buildVaultBitauthTemplate(params: {
     : {
         debug_tx_input_0: {
           name: "Vault Spend (Input 0)",
-          description: `Bitauth IDE template for ${params.label ?? "SphincsVault"} (${params.version})`,
+          description: `Bitauth IDE template for ${params.label ?? "SphincsVault"}`,
           transaction: {
             version: 2,
             inputs: [
@@ -732,33 +664,26 @@ export function buildVaultBitauthTemplate(params: {
       script: FN_LE4_ASM,
     },
     fn_varint: {
-      name: isV2 ? "Fn 19: CompactSize VarInt (64-bit)" : "Fn 19: CompactSize VarInt (16-bit)",
-      script: isV2 ? FN_VARINT_V2_ASM : FN_VARINT_V1_ASM,
+      name: "Fn 19: CompactSize VarInt (64-bit)",
+      script: FN_VARINT_ASM,
     },
-    ...(isV2
-      ? {
-          fn_token_prefix: {
-            name: "Fn 20: CashTokens Prefix",
-            script: FN_TOKEN_PREFIX_ASM,
-          },
-          fn_serialize_out: {
-            name: "Fn 21: Serialize Output/UTXO",
-            script: FN_SERIALIZE_OUT_ASM,
-          },
-        }
-      : {}),
+    fn_token_prefix: {
+      name: "Fn 20: CashTokens Prefix",
+      script: FN_TOKEN_PREFIX_ASM,
+    },
+    fn_serialize_out: {
+      name: "Fn 21: Serialize Output/UTXO",
+      script: FN_SERIALIZE_OUT_ASM,
+    },
   };
 
   return {
     $schema: "https://libauth.org/schemas/wallet-template-v0.schema.json",
     name: params.label
       ? `SphincsVault · ${params.label}`
-      : isV2
-        ? "SphincsVault SLH-DSA-SHA2-128s (v2 CashTokens)"
-        : "SphincsVault SLH-DSA-SHA2-128s (v1 BCH)",
-    description: isV2
-      ? "FIPS 205 Pure SLH-DSA-SHA2-128s P2SH32 verifier (1,412 B) with CashTokens SIGHASH_UTXOS (0x61) in BCH Script"
-      : "FIPS 205 Pure SLH-DSA-SHA2-128s P2SH32 verifier (1,243 B) with SIGHASH_ALL|FORKID (0x41) in BCH Script",
+      : "SphincsVault SLH-DSA-SHA2-128s",
+    description:
+      "FIPS 205 Pure SLH-DSA-SHA2-128s P2SH32 verifier (1,412 B) with CashTokens SIGHASH_UTXOS (0x61) in BCH Script",
     entities: {},
     scenarios,
     scripts,

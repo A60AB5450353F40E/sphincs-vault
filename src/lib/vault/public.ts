@@ -40,8 +40,8 @@ export interface VaultRecord {
   redeemHash32Hex: string;
   lockingScriptHex: string;
   cashAddr: string;
-  /** Present ONLY for `v2-cashtokens` vaults! Undefined for `v1-bch` so tokens are never sent to v1. */
-  tokenCashAddr?: string;
+  /** Token-aware P2SH32 CashAddr (`r...`) for BCH & CashTokens. */
+  tokenCashAddr: string;
   electrumScripthash: string;
   sighashType: number;
   expectedScriptSigBytes: number;
@@ -126,8 +126,7 @@ export function compiledToRecord(
     redeemHash32Hex: compiled.redeemHash32Hex,
     lockingScriptHex: compiled.lockingScriptHex,
     cashAddr: compiled.cashAddr,
-    // NEVER expose a token-aware address for v1-bch (sending tokens to v1 permanently locks them!)
-    tokenCashAddr: compiled.version === "v2-cashtokens" ? compiled.tokenCashAddr : undefined,
+    tokenCashAddr: compiled.tokenCashAddr,
     electrumScripthash: compiled.electrumScripthash,
     sighashType: compiled.sighashType,
     expectedScriptSigBytes: compiled.expectedScriptSigBytes,
@@ -138,7 +137,7 @@ export function compiledToRecord(
 export function createWatchOnlyVault(params: {
   pubkey32Hex: string;
   network: BchNetworkId;
-  version: VaultScriptVersion;
+  version?: VaultScriptVersion;
   label?: string;
 }): VaultRecord {
   const clean = params.pubkey32Hex.trim().replace(/^0x/i, "");
@@ -150,9 +149,9 @@ export function createWatchOnlyVault(params: {
     throw new Error(`Expected 32-byte SLH-DSA-SHA2-128s public key, got ${pkBytes.length} bytes`);
   }
   const prefix = BCH_NETWORKS[params.network].cashAddrPrefix;
-  const compiled = compileVaultContract(pkBytes, prefix, params.version);
+  const compiled = compileVaultContract(pkBytes, prefix, "v2-cashtokens");
   return compiledToRecord(compiled, {
-    id: `${params.network}:${params.version}:${compiled.pubkey32Hex.slice(0, 16)}`,
+    id: `${params.network}:v2-cashtokens:${compiled.pubkey32Hex.slice(0, 16)}`,
     label: params.label ?? `Watch Vault ${compiled.pubkey32Hex.slice(0, 8)}`,
     index: -1,
     sourceMode: "watch-only",
@@ -166,7 +165,7 @@ export function createWatchOnlyVault(params: {
 export function rehydrateCachedPublicVault(cached: CachedPublicVault): VaultRecord {
   const pk = hexToBytes(cached.pubkey32Hex);
   const prefix = BCH_NETWORKS[cached.network].cashAddrPrefix;
-  const compiled = compileVaultContract(pk, prefix, cached.version);
+  const compiled = compileVaultContract(pk, prefix, "v2-cashtokens");
   return compiledToRecord(compiled, {
     id: cached.id,
     label: cached.label,
