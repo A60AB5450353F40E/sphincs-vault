@@ -1,13 +1,11 @@
 /**
- * Annotated Bitauth IDE WalletTemplate (`wallet-template-v0`) builder for SphincsVault's
- * 1,412-byte CashTokens + SIGHASH_UTXOS (0x61) P2SH32 redeemScript.
- *
- * Zero WASM / zero `@bitauth/libauth` runtime imports so UI routes (`/`) stay lean;
- * exact byte-for-byte equivalence against `compileVaultContract()` is verified in
- * `src/lib/__tests__/vault.test.ts` using `@bitauth/libauth`'s `walletTemplateToCompilerBch`.
+ * Annotated Bitauth IDE WalletTemplate (`wallet-template-v0`) builder for
+ * CHIP-2026-06 Hybrid secp256k1 (Schnorr) + SLH-DSA-SHA2-128s P2SH32 vaults
+ * with CashTokens SIGHASH_UTXOS (0x61).
  */
 
-import { MAINNET_PROOFS } from "../network/config";
+import { hexToBytes } from "../crypto/bytes";
+import { parseHybridCompoundPubkey } from "../crypto/secp256k1-check";
 import type { VaultScriptVersion } from "./script";
 
 export interface BitauthWalletTemplate {
@@ -69,50 +67,41 @@ export interface BitauthWalletTemplate {
   supported: ["BCH_2026_05", "BCH_SPEC"];
 }
 
-function wotsStepAsm(step: number): string {
-  const pushStep = step === 0 ? "<0x00>" : `<${step}>`;
-  return `OP_OVER ${pushStep} OP_CAT OP_SWAP OP_CAT OP_SHA256 <16> OP_SPLIT OP_DROP`;
-}
+const VM_BUDGET_PAD_ASM = `// 512-byte extra VM budget. NOT as input, so we avoid malleability.
+<0x${"00".repeat(512)}> OP_DROP`;
 
-function buildStaticWotsTableAsm(): string {
-  const lines: string[] = [
-    "// ============================================================================",
-    "// 1. 5-Step Chunked WOTS+ Hash-Chain Dispatch Table (Functions 0..15, 474 B)",
-    "// ============================================================================",
-    "// Invoking Fn d runs hash steps d..14 in at most 2 hops (C_0..4 -> C_5 -> C_10).",
-    "// Kept static at 474 B for maximum May 2026 standard density headroom (+277 hashes)",
-    "// and exact P2SH32 compatibility with live BCH Mainnet Proof #2.",
-    "<0> <15> OP_DEFINE // Fn 15: no-op (0 steps)",
-  ];
+const WOTS_STEP_SUFFIX_ASM = `// Shared 7-byte suffix for each WOTS+ hash chain step:
+// Stack: [prefix, x, prefix, byte(step)] -> [prefix, SHA256(prefix||byte(step)||x)[0..16]]
+OP_CAT
+OP_SWAP
+OP_CAT
+OP_SHA256
+<16> OP_SPLIT OP_DROP`;
 
-  // C_14..C_10 (direct steps k..14)
-  for (let k = 14; k >= 10; k--) {
-    const steps: string[] = [];
-    for (let j = k; j < 15; j++) steps.push(wotsStepAsm(j));
-    lines.push(`<${steps.join(" ")}> <${k}> OP_DEFINE // Fn ${k}: steps ${k}..14`);
-  }
-
-  // C_9..C_5 (steps k..9, then tail-call Fn 10)
-  for (let k = 9; k >= 5; k--) {
-    const steps: string[] = [];
-    for (let j = k; j < 10; j++) steps.push(wotsStepAsm(j));
-    steps.push("<10> OP_INVOKE");
-    lines.push(`<${steps.join(" ")}> <${k}> OP_DEFINE // Fn ${k}: steps ${k}..9 -> Fn 10`);
-  }
-
-  // C_4..C_0 (steps k..4, then tail-call Fn 5)
-  for (let k = 4; k >= 0; k--) {
-    const steps: string[] = [];
-    for (let j = k; j < 5; j++) steps.push(wotsStepAsm(j));
-    steps.push("<5> OP_INVOKE");
-    lines.push(`<${steps.join(" ")}> <${k}> OP_DEFINE // Fn ${k}: steps ${k}..4 -> Fn 5`);
-  }
-
-  return lines.join("\n");
-}
+const DYNAMIC_WOTS_TABLE_ASM = `// ============================================================================
+// 2. Dynamically Generate WOTS+ Hash-Chain Dispatch Table (Functions 0..15)
+// ============================================================================
+// Invoking function d runs steps d..14 of SHA256(prefix || byte(step) || x)[0..16].
+<wots_step_suffix>
+<0> OP_DUP <15> OP_DEFINE        // Fn 15: empty body (0 hashes)
+<14>
+OP_BEGIN
+  <0x78>                         // OP_OVER
+  OP_OVER <80> OP_ADD            // Opcode byte OP_k (0x50 + k, for k = 1..14)
+  OP_CAT
+  <3> OP_PICK OP_CAT             // Step k = OP_OVER || OP_k || wots_step_suffix
+  OP_ROT OP_CAT                  // Prepend step k to body(k+1)
+  OP_TUCK OP_OVER OP_DEFINE      // Register Fn k, keep body(k) on stack
+  OP_1SUB OP_DUP OP_NOT
+OP_UNTIL
+OP_DROP OP_SWAP
+<0x780100>                       // Step 0 prefix: OP_OVER <0x00> (1-byte zero)
+OP_SWAP OP_CAT
+OP_SWAP OP_CAT
+<0> OP_DEFINE                    // Fn 0: full 15-step chain (steps 0..14)`;
 
 const FN_MERKLE_ASM = `// Fn 16 (0x10): Walk a Merkle authentication path (shared by FORS and XMSS)
-// Input:  [adrs_prefix, auth_path, leaf_node, leaf_idx, tree_height]
+// Input:  [adrs_prefix, auth_path, leaf_idx, leaf_node, tree_height]
 // Output: [root_node]
 <3> OP_ROLL OP_SWAP
 <3> OP_ROLL
@@ -223,7 +212,7 @@ const FN_LE4_ASM = `// Fn 18 (0x12): Encode unsigned integer as 4-byte little-en
 <5> OP_NUM2BIN
 <4> OP_SPLIT OP_DROP`;
 
-const FN_VARINT_ASM = `// Fn 19 (0x13): Encode non-negative integer as Bitcoin CompactSize (VarInt, up to 64-bit)
+const FN_VARINT_ASM = `// Fn 19 (0x13): Encode non-negative integer as Bitcoin CompactSize (VarInt)
 OP_DUP <253> OP_LESSTHAN
 OP_IF
   <2> OP_NUM2BIN <1> OP_SPLIT OP_DROP
@@ -368,16 +357,14 @@ OP_TXLOCKTIME <18> OP_INVOKE OP_CAT                    // || LE4(nLockTime)
 <0x61000000> OP_CAT                                    // || sighash type 0x61
 OP_HASH256                                             // M = HASH256(preimage)`;
 
-const SLHDSA_VERIFY_BODY_ASM = `// ============================================================================
-// 5. Parse Public Key & 7,856-byte Signature, Compute H_msg (m = 30 bytes)
+const SLHDSA_VERIFY_BODY_HYBRID_ASM = `// ============================================================================
+// 5. Split SLH-DSA Public Key & 7,856-byte Signature, Compute H_msg (m = 30B)
 // ============================================================================
 OP_SWAP
-OP_SIZE <32> OP_NUMEQUALVERIFY
 <16> OP_SPLIT                                          // PK.seed (16B) || PK.root (16B)
 OP_DUP OP_TOALTSTACK                                   // Altstack: [PK.root]
 
 <3> OP_ROLL
-OP_SIZE <7856> OP_NUMEQUALVERIFY                       // SLH-DSA-128s sig length
 <16> OP_SPLIT                                          // R (16B) || rest
 <2912> OP_SPLIT                                        // SIG_FORS (2,912B) || SIG_HT (4,928B)
 OP_TOALTSTACK                                          // Altstack: [PK.root, SIG_HT]
@@ -509,23 +496,47 @@ OP_FROMALTSTACK OP_DROP  // Drop empty SIG_HT remainder
 OP_FROMALTSTACK          // Pop hardcoded PK.root
 OP_EQUAL`;
 
+function buildHybridPreludeAsm(compoundPubkey66Hex: string): string {
+  return `// ============================================================================
+// 1. Parse CHIP-2026-06 Compound Sig & PubKey, Verify secp256k1 Leg First
+// ============================================================================
+// Compound signature: frame(secp_sig) || slhdsa_sig (7,856B) || ht (1B = 0x61)
+<1> OP_SPLIT                                           // [len_byte, rest]
+OP_SWAP <0x00> OP_CAT OP_BIN2NUM                       // [rest, L]
+OP_DUP <1> <76> OP_WITHIN OP_VERIFY                    // Enforce 1 <= L <= 75 (0x01..0x4b, non-empty minimal frame())
+OP_SPLIT                                               // [secp_sig, after_secp]
+OP_SIZE <7857> OP_NUMEQUALVERIFY                       // Enforce exact 7,856B SLH-DSA sig + 1B sighash type
+<7856> OP_SPLIT                                        // [secp_sig, slhdsa_sig, ht]
+OP_DUP <0x61> OP_EQUALVERIFY                           // Enforce SIGHASH_ALL | SIGHASH_UTXOS | SIGHASH_FORKID (0x61)
+OP_ROT OP_SWAP OP_CAT                                  // [slhdsa_sig, secp_sig || 0x61]
+
+// Hardcoded CHIP-2026-06 Compound Public Key (66B):
+//   compressed secp256k1 (33B) || dispatch byte 0x08 (1B) || SLH-DSA-SHA2-128s (32B)
+<0x${compoundPubkey66Hex}>
+OP_SIZE <66> OP_NUMEQUALVERIFY
+<33> OP_SPLIT                                          // [slhdsa_sig, secp_sig || 0x61, secp_pk, slhdsa_elem]
+<1> OP_SPLIT                                           // [slhdsa_sig, secp_sig || 0x61, secp_pk, dispatch, slhdsa_pk]
+OP_SWAP <0x08> OP_EQUALVERIFY                          // Enforce hardcoded SLH-DSA-SHA2-128s dispatch byte 0x08
+OP_TOALTSTACK                                          // Altstack: [slhdsa_pk (32B)]
+OP_CHECKSIGVERIFY                                      // Verify secp256k1 Schnorr leg
+OP_FROMALTSTACK                                        // [slhdsa_sig (7,856B), slhdsa_pk (32B)]`;
+}
+
 /**
  * Construct a fully annotated Bitauth IDE WalletTemplate (`wallet-template-v0`)
- * that compiles byte-for-byte identically to `compileVaultContract(pubkey32, prefix, version)`.
+ * that compiles byte-for-byte identically to `compileVaultContract(compoundPubkey66, prefix)`.
  */
 export function buildVaultBitauthTemplate(params: {
-  pubkey32Hex: string;
+  compoundPubkey66Hex: string;
   version?: VaultScriptVersion;
   label?: string;
 }): BitauthWalletTemplate {
-  const pkHex = params.pubkey32Hex.trim().toLowerCase().replace(/^0x/i, "");
-  if (!/^[0-9a-f]{64}$/.test(pkHex)) {
-    throw new Error("Expected 32-byte (64-hex) SLH-DSA-SHA2-128s public key");
-  }
+  const pkHex = params.compoundPubkey66Hex.trim().toLowerCase().replace(/^0x/i, "");
+  parseHybridCompoundPubkey(hexToBytes(pkHex));
 
   const fnDefs = [
     "// ============================================================================",
-    "// 2. Register SLH-DSA & BCH Sighash Subroutines (Functions 16..21)",
+    "// 3. Register SLH-DSA & BCH Sighash Subroutines (Functions 16..21)",
     "// ============================================================================",
     "<fn_merkle>        <16> OP_DEFINE",
     "<fn_wots_pk>       <17> OP_DEFINE",
@@ -535,114 +546,56 @@ export function buildVaultBitauthTemplate(params: {
     "<fn_serialize_out> <21> OP_DEFINE",
   ].join("\n");
 
-  const pkSection = [
-    "// ============================================================================",
-    "// 3. Hardcoded SLH-DSA-SHA2-128s Public Key (PK.seed 16B || PK.root 16B)",
-    "// ============================================================================",
-    `<0x${pkHex}>`,
-  ].join("\n");
-
   const prevoutScript = [
-    buildStaticWotsTableAsm(),
+    VM_BUDGET_PAD_ASM,
+    "",
+    buildHybridPreludeAsm(pkHex),
+    "",
+    DYNAMIC_WOTS_TABLE_ASM,
     "",
     fnDefs,
     "",
-    pkSection,
-    "",
     SIGHASH_V2_ASM,
     "",
-    SLHDSA_VERIFY_BODY_ASM,
+    SLHDSA_VERIFY_BODY_HYBRID_ASM,
   ].join("\n");
 
-  const isMainnetProof = pkHex === MAINNET_PROOFS.v2CashTokens.pubkey32Hex;
-
-  const scenarios: BitauthWalletTemplate["scenarios"] = isMainnetProof
-    ? {
-        debug_tx_input_0: {
-          name: "Mainnet Proof (Input 0)",
-          description: `Live BCH Mainnet CashTokens spend ${MAINNET_PROOFS.v2CashTokens.spendTxid}`,
-          transaction: {
-            version: 2,
-            inputs: [
-              {
-                outpointTransactionHash: MAINNET_PROOFS.v2CashTokens.fundingTxid,
-                outpointIndex: 0,
-                unlockingBytecode: ["slot"],
-                sequenceNumber: 4294967295,
-              },
-            ],
-            outputs: [
-              {
-                lockingBytecode: "76a914006e739017dde1a4054d72e21096b182f3d7f04988ac",
-                valueSatoshis: 8500,
-                token: {
-                  amount: "2100000000000000",
-                  category: MAINNET_PROOFS.v2CashTokens.category,
-                  nft: {
-                    capability: "mutable",
-                    commitment: "50512d5350454e542d534c482d4453412d31323873",
-                  },
-                },
-              },
-              {
-                lockingBytecode:
-                  "6a3c534c482d4453412d534841322d31323873202b2043617368546f6b656e7320534947484153485f5554584f5320707572652042434820536372697074",
-                valueSatoshis: 0,
-              },
-            ],
-            locktime: 0,
+  const scenarios: BitauthWalletTemplate["scenarios"] = {
+    debug_tx_input_0: {
+      name: "Vault Spend (Input 0)",
+      description: `Bitauth IDE template for ${params.label ?? "Hybrid SphincsVault"}`,
+      transaction: {
+        version: 2,
+        inputs: [
+          {
+            outpointTransactionHash: "00".repeat(32),
+            outpointIndex: 0,
+            unlockingBytecode: ["slot"],
+            sequenceNumber: 4294967295,
           },
-          sourceOutputs: [
-            {
-              lockingBytecode: ["slot"],
-              valueSatoshis: 20000,
-              token: {
-                amount: "2100000000000000",
-                category: MAINNET_PROOFS.v2CashTokens.category,
-                nft: {
-                  capability: "mutable",
-                  commitment: "535048494e43532b207631",
-                },
-              },
-            },
-          ],
-        },
-      }
-    : {
-        debug_tx_input_0: {
-          name: "Vault Spend (Input 0)",
-          description: `Bitauth IDE template for ${params.label ?? "SphincsVault"}`,
-          transaction: {
-            version: 2,
-            inputs: [
-              {
-                outpointTransactionHash: "00".repeat(32),
-                outpointIndex: 0,
-                unlockingBytecode: ["slot"],
-                sequenceNumber: 4294967295,
-              },
-            ],
-            outputs: [
-              {
-                lockingBytecode: "76a914000000000000000000000000000000000000000088ac",
-                valueSatoshis: 8500,
-              },
-            ],
-            locktime: 0,
+        ],
+        outputs: [
+          {
+            lockingBytecode: "76a914000000000000000000000000000000000000000088ac",
+            valueSatoshis: 8500,
           },
-          sourceOutputs: [
-            {
-              lockingBytecode: ["slot"],
-              valueSatoshis: 20000,
-            },
-          ],
+        ],
+        locktime: 0,
+      },
+      sourceOutputs: [
+        {
+          lockingBytecode: ["slot"],
+          valueSatoshis: 20000,
         },
-      };
+      ],
+    },
+  };
 
   const scripts: BitauthWalletTemplate["scripts"] = {
     input_0: {
       name: "input_0",
-      script: "<> // Paste 7,856-byte SLH-DSA-SHA2-128s signature here",
+      script:
+        "<> // Paste CHIP-2026-06 compound signature here: 0x40 || schnorr_sig(64B) || slhdsa_sig(7856B) || 0x61 (7,922B)",
       unlocks: "prevout_0",
       passes: ["debug_tx_input_0"],
     },
@@ -650,6 +603,10 @@ export function buildVaultBitauthTemplate(params: {
       name: "prevout_0",
       lockingType: "p2sh32",
       script: prevoutScript,
+    },
+    wots_step_suffix: {
+      name: "WOTS+ Chain Step Suffix",
+      script: WOTS_STEP_SUFFIX_ASM,
     },
     fn_merkle: {
       name: "Fn 16: Merkle Auth Path",
@@ -664,7 +621,7 @@ export function buildVaultBitauthTemplate(params: {
       script: FN_LE4_ASM,
     },
     fn_varint: {
-      name: "Fn 19: CompactSize VarInt (64-bit)",
+      name: "Fn 19: CompactSize VarInt",
       script: FN_VARINT_ASM,
     },
     fn_token_prefix: {
@@ -680,10 +637,10 @@ export function buildVaultBitauthTemplate(params: {
   return {
     $schema: "https://libauth.org/schemas/wallet-template-v0.schema.json",
     name: params.label
-      ? `SphincsVault · ${params.label}`
-      : "SphincsVault SLH-DSA-SHA2-128s",
+      ? `SphincsVault Hybrid · ${params.label}`
+      : "Hybrid secp256k1 + SLH-DSA-SHA2-128s Verifier",
     description:
-      "FIPS 205 Pure SLH-DSA-SHA2-128s P2SH32 verifier (1,412 B) with CashTokens SIGHASH_UTXOS (0x61) in BCH Script",
+      "CHIP-2026-06 Hybrid secp256k1 (Schnorr) + FIPS 205 Pure SLH-DSA-SHA2-128s verifier with CashTokens SIGHASH_UTXOS (0x61) in BCH Script",
     entities: {},
     scenarios,
     scripts,
@@ -706,13 +663,11 @@ function bytesToBase64Url(bytes: Uint8Array): string {
   return base64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
-/**
- * Compress a Bitauth IDE WalletTemplate using standard RFC 1950 zlib (`CompressionStream("deflate")`)
- * and build a direct `https://ide.bitauth.com/import-template/<base64url>` URL.
- */
 export async function encodeBitauthIdeImportUrl(template: BitauthWalletTemplate): Promise<string> {
   if (typeof CompressionStream !== "function") {
-    throw new Error("CompressionStream is unavailable in this browser — copy the JSON template instead.");
+    throw new Error(
+      "CompressionStream is unavailable in this browser — copy the JSON template instead."
+    );
   }
   const jsonBytes = new TextEncoder().encode(JSON.stringify(template));
   const stream = new Blob([jsonBytes])

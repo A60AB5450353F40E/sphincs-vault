@@ -156,7 +156,7 @@ export function WithdrawTab({
   );
 
   const estimatedMinFeeSat = useMemo(
-    () => BigInt(Math.max(1, selectedUtxos.length)) * 11_500n,
+    () => BigInt(Math.max(1, selectedUtxos.length)) * 12_000n,
     [selectedUtxos.length]
   );
   const needsExternalFee = selectedUtxos.length > 0 && selectedBchSat < estimatedMinFeeSat + 800n;
@@ -296,8 +296,8 @@ export function WithdrawTab({
           valueSat: BigInt(u.value).toString(),
           lockingScriptHex: vault.lockingScriptHex,
           redeemScriptHex: vault.redeemScriptHex,
-          pubkey32Hex: vault.pubkey32Hex,
-          version: "v2-cashtokens",
+          compoundPubkey66Hex: vault.compoundPubkey66Hex,
+          version: "v3-hybrid-cashtokens",
           token: u.token_data,
         })),
         recipientAddress: recipient.trim(),
@@ -766,7 +766,9 @@ export function WithdrawTab({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-sm font-semibold text-[#24DDA2]">
               <CheckCircle2 className="h-5 w-5" />
-              Verified in @bitauth/libauth VM (0 SigChecks)
+              Verified in @bitauth/libauth VM (
+              {signedTx.inputs.reduce((s, inp) => s + inp.vmMetrics.signatureCheckCount, 0)} SigCheck
+              {signedTx.inputs.length === 1 ? "" : "s"} · Hybrid Schnorr + SLH-DSA)
             </div>
             <div className="tabular-nums font-mono text-xs text-[#9EB0CE]">
               {signedTx.sizeBytes.toLocaleString()} B · {BigInt(signedTx.feeSat).toLocaleString()} sat

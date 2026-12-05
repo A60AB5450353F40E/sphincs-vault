@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 import { useWallet } from "@/contexts/WalletContext";
 import {
-  type EncryptedVaultBackupV1,
+  type EncryptedVaultBackupV2,
   QUANTUM_SAFE_MIN_BITS,
   type VaultRecord,
   buildWalletAnchorMessage,
@@ -25,9 +25,13 @@ import {
   estimatePassphraseBits,
 } from "@/lib/vault/public";
 import { getVaultWorker } from "@/lib/vault/worker-client";
-import { MAINNET_PROOFS } from "@/lib/network/config";
 
 type UnlockTab = "pq-mnemonic" | "wallet-passphrase" | "import";
+
+const HYBRID_TEMPLATE_EXAMPLE_PK66 =
+  "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798" +
+  "08" +
+  "e76a8e57b1238d95213301c78c089c0e53558c9f0cbb937df0ccfdda6739ef4a";
 
 export function VaultUnlockPanel({
   isBusy,
@@ -50,11 +54,13 @@ export function VaultUnlockPanel({
   onUnlockWithMnemonic: (mnemonic: string, passphrase: string) => Promise<void>;
   onAddWatchVault: (vault: VaultRecord) => void;
   onImportSecret: (params: {
-    seckeyOrSeedHex: string;
+    combinedSecretHex?: string;
+    secp256k1PrivKeyHex?: string;
+    slhdsaSeckeyOrSeedHex?: string;
     label?: string;
   }) => Promise<void>;
   onImportEncryptedBackup: (params: {
-    backup: EncryptedVaultBackupV1;
+    backup: EncryptedVaultBackupV2;
     backupPassphrase: string;
     labelOverride?: string;
   }) => Promise<void>;
@@ -91,7 +97,7 @@ export function VaultUnlockPanel({
     if (!t.startsWith("{")) return false;
     try {
       const p = JSON.parse(t) as { format?: string };
-      return p.format === "bch-sphincs-vault-encrypted-backup-v1";
+      return p.format === "bch-sphincs-vault-encrypted-backup-v2";
     } catch {
       return false;
     }
@@ -184,57 +190,57 @@ export function VaultUnlockPanel({
     setError(null);
     const trimmed = importInput.trim();
     if (!trimmed) {
-      setError("Paste a 32-byte public key, 48-byte seed, 64-byte secret key, or backup JSON.");
+      setError(
+        "Paste a 66-byte compound pubkey hex (132 hex), 80/96-byte hybrid secret hex, or backup JSON."
+      );
       return;
     }
     try {
       if (trimmed.startsWith("{")) {
-        const parsed = JSON.parse(trimmed) as Partial<EncryptedVaultBackupV1> & {
-          slhdsa?: { seckey_hex?: string; seed_hex?: string; pubkey32_hex?: string };
-          seckeyHex?: string;
-          seed48Hex?: string;
-          pubkey32Hex?: string;
+        const parsed = JSON.parse(trimmed) as Partial<EncryptedVaultBackupV2> & {
+          secp256k1PrivKeyHex?: string;
+          slhdsaSeckeyHex?: string;
+          slhdsaSeed48Hex?: string;
+          compoundPubkey66Hex?: string;
           label?: string;
           version?: string;
         };
 
-        if (parsed.version && parsed.version !== "v2-cashtokens") {
-          throw new Error("Legacy v1 vaults are no longer supported.");
+        if (parsed.version && parsed.version !== "v3-hybrid-cashtokens") {
+          throw new Error(
+            `Incompatible vault version "${parsed.version}" (expected v3-hybrid-cashtokens).`
+          );
         }
 
-        if (parsed.format === "bch-sphincs-vault-encrypted-backup-v1") {
+        if (parsed.format === "bch-sphincs-vault-encrypted-backup-v2") {
           if (!backupDecryptPass) {
             setError("Enter the backup passphrase to decrypt this file.");
             return;
           }
           await onImportEncryptedBackup({
-            backup: parsed as EncryptedVaultBackupV1,
+            backup: parsed as EncryptedVaultBackupV2,
             backupPassphrase: backupDecryptPass,
             labelOverride: importLabel.trim() || undefined,
           });
           clearSensitiveInputs();
-          toast.success("Decrypted and unlocked vault in Web Worker");
+          toast.success("Decrypted and unlocked hybrid vault in Web Worker");
           return;
         }
 
-        const secret =
-          parsed.seckeyHex ||
-          parsed.seed48Hex ||
-          parsed.slhdsa?.seckey_hex ||
-          parsed.slhdsa?.seed_hex;
-        const pub = parsed.pubkey32Hex || parsed.slhdsa?.pubkey32_hex;
-        if (secret) {
+        const slhdsaSecret = parsed.slhdsaSeckeyHex || parsed.slhdsaSeed48Hex;
+        if (parsed.secp256k1PrivKeyHex && slhdsaSecret) {
           await onImportSecret({
-            seckeyOrSeedHex: secret,
-            label: importLabel.trim() || parsed.label || "Imported Vault",
+            secp256k1PrivKeyHex: parsed.secp256k1PrivKeyHex,
+            slhdsaSeckeyOrSeedHex: slhdsaSecret,
+            label: importLabel.trim() || parsed.label || "Imported Hybrid Vault",
           });
           clearSensitiveInputs();
-          toast.success("Imported vault into isolated Web Worker");
+          toast.success("Imported hybrid vault into isolated Web Worker");
           return;
         }
-        if (pub) {
+        if (parsed.compoundPubkey66Hex) {
           const rec = createWatchOnlyVault({
-            pubkey32Hex: pub,
+            compoundPubkey66Hex: parsed.compoundPubkey66Hex,
             network,
             label: importLabel.trim() || parsed.label || "Watch Vault",
           });
@@ -243,45 +249,46 @@ export function VaultUnlockPanel({
           toast.success(`Added watch-only vault ${rec.label}`);
           return;
         }
-        throw new Error("JSON does not contain an encrypted backup, secret key, seed, or public key.");
+        throw new Error(
+          "JSON does not contain an encrypted backup, hybrid secret keys, or 66-byte compound public key."
+        );
       }
 
       const hexClean = trimmed.replace(/^0x/i, "");
-      if (hexClean.length === 64 || hexClean.length === 66) {
+      if (hexClean.length === 132) {
         const rec = createWatchOnlyVault({
-          pubkey32Hex: hexClean,
+          compoundPubkey66Hex: hexClean,
           network,
           label: importLabel.trim() || undefined,
         });
         onAddWatchVault(rec);
         clearSensitiveInputs();
         toast.success(`Watching ${rec.label}`);
-      } else if (hexClean.length === 96 || hexClean.length === 128) {
+      } else if (hexClean.length === 160 || hexClean.length === 192) {
         await onImportSecret({
-          seckeyOrSeedHex: hexClean,
+          combinedSecretHex: hexClean,
           label: importLabel.trim() || undefined,
         });
         clearSensitiveInputs();
-        toast.success("Imported vault into isolated Web Worker");
+        toast.success("Imported hybrid vault into isolated Web Worker");
       } else {
-        throw new Error("Expected 64 hex (pubkey), 96 hex (seed), 128 hex (seckey), or backup JSON.");
+        throw new Error(
+          "Expected 132 hex (66B compound pubkey), 160 hex (32B secp + 48B SLH-DSA seed), 192 hex (32B secp + 64B SLH-DSA seckey), or backup JSON."
+        );
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Invalid import input");
     }
   };
 
-  const loadMainnetProof = () => {
-    const proof = MAINNET_PROOFS.v2CashTokens;
+  const loadHybridExample = () => {
     const rec = createWatchOnlyVault({
-      pubkey32Hex: proof.pubkey32Hex,
-      network: "mainnet",
-      label: proof.label,
+      compoundPubkey66Hex: HYBRID_TEMPLATE_EXAMPLE_PK66,
+      network,
+      label: "CHIP-2026-06 Template Example",
     });
     onAddWatchVault(rec);
-    if (network === "mainnet") {
-      toast.success("Loaded live BCH Mainnet proof");
-    }
+    toast.success("Loaded watch-only hybrid template vault");
   };
 
   return (
@@ -289,10 +296,11 @@ export function VaultUnlockPanel({
       <div className="mb-6 flex items-start justify-between gap-3">
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight text-white">
-            Quantum-Safe BCH Vaults
+            Hybrid Quantum-Safe BCH Vaults
           </h1>
           <p className="mt-1 text-sm text-[#9EB0CE]">
-            Pure BCH Script SLH-DSA-128s for BCH &amp; CashTokens. Secrets stay in RAM only.
+            CHIP-2026-06 Hybrid secp256k1 Schnorr + SLH-DSA-128s for BCH &amp; CashTokens. Secrets
+            stay in RAM only.
           </p>
         </div>
         {canClose && onClose && (
@@ -589,7 +597,7 @@ export function VaultUnlockPanel({
             rows={3}
             value={importInput}
             onChange={(e) => setImportInput(e.target.value)}
-            placeholder="Paste 32B public key hex, 48B seed / 64B secret key hex, or encrypted backup JSON…"
+            placeholder="Paste 66B compound pubkey (132 hex), 80B/96B hybrid secret hex, or encrypted backup JSON…"
             className="w-full rounded-xl border border-white/15 bg-[#070B14] p-3.5 font-mono text-sm leading-relaxed text-white placeholder-[#9EB0CE]/50 focus:border-sky-400 focus:outline-none"
           />
 
@@ -623,14 +631,14 @@ export function VaultUnlockPanel({
           </div>
 
           <div className="flex items-center justify-between border-t border-white/10 pt-3.5 text-sm">
-            <span className="text-[#9EB0CE]">Want to inspect a live vault?</span>
+            <span className="text-[#9EB0CE]">Want to inspect the hybrid script?</span>
             <button
               type="button"
               disabled={isBusy}
-              onClick={loadMainnetProof}
+              onClick={loadHybridExample}
               className="font-medium text-[#24DDA2] hover:underline disabled:opacity-50"
             >
-              Load Mainnet Proof
+              Load Template Vault
             </button>
           </div>
         </div>

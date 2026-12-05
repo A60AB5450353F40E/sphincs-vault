@@ -1,16 +1,11 @@
 /**
  * Main-thread-safe public vault types, watch-only / cache helpers, and passphrase entropy estimator.
- *
- * Intentionally separated from `derivation.ts` so UI routes (`/`) never pull `@bitauth/libauth`'s
- * eager WASM crypto binaries (`bip39.js` -> `default-crypto-instances.js`) into the main-thread
- * bundle. Only `bip39WordListEnglish` (pure string array, zero WASM) is imported here; all actual
- * BIP-39 generation, checksum validation, and PBKDF2-SHA512 seed derivation execute via
- * `@bitauth/libauth` inside `derivation.ts` and the dedicated Web Worker (`vault.worker.ts`).
+ * Keeps libauth WASM crypto binaries out of the `/` page bundle.
  */
 
 import { bip39WordListEnglish } from "@bitauth/libauth";
 import { hexToBytes } from "../crypto/bytes";
-import { SLHDSA_PUBKEY_SIZE } from "../crypto/slhdsa128s";
+import { parseHybridCompoundPubkey } from "../crypto/secp256k1-check";
 import { BCH_NETWORKS, type BchNetworkId } from "../network/config";
 import {
   type CompiledVaultContract,
@@ -20,10 +15,6 @@ import {
 
 export type VaultSourceMode = "wallet-passphrase" | "pq-mnemonic" | "imported" | "watch-only";
 
-/**
- * Public-only VaultRecord safe to hold in React state and main thread.
- * Secret keys NEVER leave the dedicated Web Worker (`src/workers/vault.worker.ts`).
- */
 export interface VaultRecord {
   id: string;
   label: string;
@@ -32,9 +23,12 @@ export interface VaultRecord {
   version: VaultScriptVersion;
   network: BchNetworkId;
   quantumSafe: boolean;
-  /** True when the dedicated Web Worker currently holds the SLH-DSA secret key in memory. */
+  /** True when the dedicated Web Worker currently holds both secp256k1 & SLH-DSA secret keys in memory. */
   hasSecret: boolean;
-  pubkey32Hex: string;
+  /** 66-byte CHIP-2026-06 compound pubkey: secp256k1(33B) || 0x08 || SLH-DSA-128s(32B). */
+  compoundPubkey66Hex: string;
+  secp256k1Pubkey33Hex: string;
+  slhdsaPubkey32Hex: string;
   redeemScriptHex: string;
   redeemScriptBytes: number;
   redeemHash32Hex: string;
@@ -47,7 +41,6 @@ export interface VaultRecord {
   expectedScriptSigBytes: number;
 }
 
-/** Non-secret public cache entry safe to persist in localStorage. */
 export interface CachedPublicVault {
   id: string;
   label: string;
@@ -56,20 +49,22 @@ export interface CachedPublicVault {
   version: VaultScriptVersion;
   network: BchNetworkId;
   quantumSafe: boolean;
-  pubkey32Hex: string;
+  compoundPubkey66Hex: string;
   cashAddr: string;
   tokenCashAddr?: string;
   electrumScripthash: string;
 }
 
-export interface EncryptedVaultBackupV1 {
-  format: "bch-sphincs-vault-encrypted-backup-v1";
+export interface EncryptedVaultBackupV2 {
+  format: "bch-sphincs-vault-encrypted-backup-v2";
   exportedAt: string;
   network: BchNetworkId;
   version: VaultScriptVersion;
   label: string;
   index: number;
-  pubkey32Hex: string;
+  compoundPubkey66Hex: string;
+  secp256k1Pubkey33Hex: string;
+  slhdsaPubkey32Hex: string;
   cashAddr: string;
   tokenCashAddr?: string;
   kdf: { name: "scrypt"; N: 32768; r: 8; p: 1; saltHex: string };
@@ -77,18 +72,12 @@ export interface EncryptedVaultBackupV1 {
   ciphertextHex: string;
 }
 
-/** Frozen domain-separation constants — NEVER modify without bumping a versioned migration. */
 export const ANCHOR_DOMAIN_STR = "BCH-SPHINCS-VAULT-ANCHOR-v1";
 export const VAULT_DERIVE_DOMAIN_STR = "BCH-SPHINCS-VAULT-DERIVE-v1";
 export const MNEMONIC_DOMAIN_STR = "BCH-SPHINCS-VAULT-MNEMONIC-v1";
 
-/** Minimum conservative entropy bits required to display the "Quantum-Safe" badge. */
 export const QUANTUM_SAFE_MIN_BITS = 100;
 
-/**
- * Exact deterministic message signed by the connected BCH wallet (`bch_signMessage`)
- * to create a private, off-chain, unlinkable anchor for P2SH32 vault discovery.
- */
 export function buildWalletAnchorMessage(network: BchNetworkId): string {
   return [
     "SPHINCS+ Post-Quantum Vault Discovery Anchor v1",
@@ -120,7 +109,9 @@ export function compiledToRecord(
     network: meta.network,
     quantumSafe: meta.quantumSafe,
     hasSecret: meta.hasSecret,
-    pubkey32Hex: compiled.pubkey32Hex,
+    compoundPubkey66Hex: compiled.compoundPubkey66Hex,
+    secp256k1Pubkey33Hex: compiled.secp256k1Pubkey33Hex,
+    slhdsaPubkey32Hex: compiled.slhdsaPubkey32Hex,
     redeemScriptHex: compiled.redeemScriptHex,
     redeemScriptBytes: compiled.redeemScript.length,
     redeemHash32Hex: compiled.redeemHash32Hex,
@@ -133,26 +124,21 @@ export function compiledToRecord(
   };
 }
 
-/** Build a watch-only P2SH32 vault from a 32-byte SLH-DSA public key hex (no secret key). */
+/** Build a watch-only hybrid P2SH32 vault from a 66-byte CHIP-2026-06 compound pubkey hex. */
 export function createWatchOnlyVault(params: {
-  pubkey32Hex: string;
+  compoundPubkey66Hex: string;
   network: BchNetworkId;
   version?: VaultScriptVersion;
   label?: string;
 }): VaultRecord {
-  const clean = params.pubkey32Hex.trim().replace(/^0x/i, "");
-  let pkBytes = hexToBytes(clean);
-  if (pkBytes.length === 33 && pkBytes[0] === 0x08) {
-    pkBytes = pkBytes.slice(1);
-  }
-  if (pkBytes.length !== SLHDSA_PUBKEY_SIZE) {
-    throw new Error(`Expected 32-byte SLH-DSA-SHA2-128s public key, got ${pkBytes.length} bytes`);
-  }
+  const clean = params.compoundPubkey66Hex.trim().replace(/^0x/i, "");
+  const pkBytes = hexToBytes(clean);
+  parseHybridCompoundPubkey(pkBytes);
   const prefix = BCH_NETWORKS[params.network].cashAddrPrefix;
-  const compiled = compileVaultContract(pkBytes, prefix, "v2-cashtokens");
+  const compiled = compileVaultContract(pkBytes, prefix, "v3-hybrid-cashtokens");
   return compiledToRecord(compiled, {
-    id: `${params.network}:v2-cashtokens:${compiled.pubkey32Hex.slice(0, 16)}`,
-    label: params.label ?? `Watch Vault ${compiled.pubkey32Hex.slice(0, 8)}`,
+    id: `${params.network}:v3-hybrid-cashtokens:${compiled.redeemHash32Hex.slice(0, 16)}`,
+    label: params.label ?? `Watch Vault ${compiled.slhdsaPubkey32Hex.slice(0, 8)}`,
     index: -1,
     sourceMode: "watch-only",
     network: params.network,
@@ -161,11 +147,10 @@ export function createWatchOnlyVault(params: {
   });
 }
 
-/** Rehydrate a locked watch-only VaultRecord from a public localStorage cache entry. */
 export function rehydrateCachedPublicVault(cached: CachedPublicVault): VaultRecord {
-  const pk = hexToBytes(cached.pubkey32Hex);
+  const pk = hexToBytes(cached.compoundPubkey66Hex);
   const prefix = BCH_NETWORKS[cached.network].cashAddrPrefix;
-  const compiled = compileVaultContract(pk, prefix, "v2-cashtokens");
+  const compiled = compileVaultContract(pk, prefix, "v3-hybrid-cashtokens");
   return compiledToRecord(compiled, {
     id: cached.id,
     label: cached.label,
@@ -186,7 +171,7 @@ export function toCachedPublicVault(v: VaultRecord): CachedPublicVault {
     version: v.version,
     network: v.network,
     quantumSafe: v.quantumSafe,
-    pubkey32Hex: v.pubkey32Hex,
+    compoundPubkey66Hex: v.compoundPubkey66Hex,
     cashAddr: v.cashAddr,
     ...(v.tokenCashAddr ? { tokenCashAddr: v.tokenCashAddr } : {}),
     electrumScripthash: v.electrumScripthash,
@@ -217,17 +202,6 @@ const COMMON_WEAK_PATTERNS = new Set([
   "passphrase",
 ]);
 
-/**
- * Conservative entropy estimator that avoids overestimating human/word-based passphrases:
- *  - Common/dictionary short passwords score near 0–24 bits.
- *  - Standard space-separated BIP-39 wordlists (12/15/18/21/24 words from `@bitauth/libauth`'s
- *    `bip39WordListEnglish`) report exact BIP-39 entropy (`128` bits for 12 words, `256` for 24)
- *    as long as words are not heavily repeated.
- *  - Multi-word passphrases (hyphen/space/underscore separated) are capped at `uniqueWords * 11`
- *    bits so 4 words = ~44 bits (NOT 140 bits!), and 10+ unique words >= 110 bits.
- *  - Single-token strings discount repeated characters and require high unique-char entropy.
- *  - Threshold for `"quantum-safe"` is `>= 100` conservative bits.
- */
 export function estimatePassphraseBits(passphrase: string): {
   bits: number;
   tier: "none" | "weak" | "moderate" | "strong" | "quantum-safe";
@@ -253,7 +227,6 @@ export function estimatePassphraseBits(passphrase: string): {
   const effectiveLen = Math.min(trimmed.length, uniqueChars * 2);
   const rawCharBits = effectiveLen * Math.log2(Math.max(charset, 2));
 
-  // Space-separated English BIP-39 phrase detection (12 words = 128 bits, 24 words = 256 bits)
   const spaceWords = trimmed
     .toLowerCase()
     .split(/\s+/)
@@ -282,9 +255,9 @@ export function estimatePassphraseBits(passphrase: string): {
     let wordBits = 0;
     for (const w of uniqueWords) {
       if (BIP39_WORD_SET.has(w)) {
-        wordBits += 11; // log2(2048) = 11 bits exact
+        wordBits += 11;
       } else if (w.length >= 4) {
-        wordBits += 10; // conservative English/custom word estimate
+        wordBits += 10;
       } else {
         wordBits += 5;
       }

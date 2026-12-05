@@ -1,15 +1,17 @@
 /**
  * Pure Bitcoin Cash Script (May 2026 Upgrade 12 VM) compiler for:
- *   - FIPS 205 SLH-DSA-SHA2-128s (SPHINCS+) signature verification
- *   - Full CashTokens + BIP-143 SIGHASH_ALL|SIGHASH_UTXOS|SIGHASH_FORKID (0x61)
- *     P2SH32 redeemScript (1,412 B; 9,274 B scriptSig; zero secp256k1)
- *   - Standalone SLH-DSA-SHA2-128s CHECKDATASIG verifier (1,052 B)
- *
- * Byte-for-byte identical to the live BCH Mainnet proof:
- *   - CashTokens spend: 6302dd40acf9af4ead81d75f8042e878c9670d0bc65c6b5930f5e78e3321cf86
+ *   - CHIP-2026-06 Hybrid secp256k1 (Schnorr) + FIPS 205 SLH-DSA-SHA2-128s
+ *     CashTokens + BIP-143 SIGHASH_ALL|SIGHASH_UTXOS|SIGHASH_FORKID (0x61)
+ *     P2SH32 redeemScript (1,570 B; 9,498 B scriptSig with 64B Schnorr)
+ *   - Standalone SLH-DSA-SHA2-128s CHECKDATASIG verifier
  */
 
 import { bytesToHex, concatBytes } from "../crypto/bytes";
+import {
+  HYBRID_COMPOUND_SIG_SIZE,
+  SCHNORR_SIG_SIZE,
+  parseHybridCompoundPubkey,
+} from "../crypto/secp256k1-check";
 import {
   type CashAddrPrefix,
   buildP2sh32LockingScript,
@@ -18,7 +20,7 @@ import {
   lockingScriptToElectrumScripthash,
 } from "../bch/cashaddr";
 
-export type VaultScriptVersion = "v2-cashtokens";
+export type VaultScriptVersion = "v3-hybrid-cashtokens";
 
 export const OP_0 = 0x00;
 export const OP_PUSHDATA1 = 0x4c;
@@ -96,9 +98,11 @@ export const OP_NUMEQUALVERIFY = 0x9d;
 export const OP_NUMNOTEQUAL = 0x9e;
 export const OP_LESSTHAN = 0x9f;
 export const OP_GREATERTHAN = 0xa0;
+export const OP_WITHIN = 0xa5;
 
 export const OP_SHA256 = 0xa8;
 export const OP_HASH256 = 0xaa;
+export const OP_CHECKSIGVERIFY = 0xad;
 export const OP_REVERSEBYTES = 0xbc;
 
 // Native Introspection
@@ -191,8 +195,10 @@ const OP_NAMES: Record<number, string> = {
   [OP_NUMNOTEQUAL]: "OP_NUMNOTEQUAL",
   [OP_LESSTHAN]: "OP_LESSTHAN",
   [OP_GREATERTHAN]: "OP_GREATERTHAN",
+  [OP_WITHIN]: "OP_WITHIN",
   [OP_SHA256]: "OP_SHA256",
   [OP_HASH256]: "OP_HASH256",
+  [OP_CHECKSIGVERIFY]: "OP_CHECKSIGVERIFY",
   [OP_REVERSEBYTES]: "OP_REVERSEBYTES",
   [OP_INPUTINDEX]: "OP_INPUTINDEX",
   [OP_ACTIVEBYTECODE]: "OP_ACTIVEBYTECODE",
@@ -315,7 +321,7 @@ export class ScriptBuilder {
   }
 }
 
-// Function IDs: 0..15 reserved for unrolled WOTS+ jump table C_0..C_15
+// Function IDs: 0..15 reserved for WOTS+ chain dispatch table C_0..C_15
 const FN_MERKLE = Uint8Array.of(0x10);
 const FN_WOTS = Uint8Array.of(0x11);
 const FN_U32LE = Uint8Array.of(0x12);
@@ -327,36 +333,35 @@ const ZEROS_3 = new Uint8Array(3);
 const ZEROS_4 = new Uint8Array(4);
 const ZEROS_8 = new Uint8Array(8);
 const ZEROS_48 = new Uint8Array(48);
+const ZEROS_512 = new Uint8Array(512);
 
-function emitWotsChainStep(s: ScriptBuilder, j: number): void {
-  s.op(OP_OVER);
-  s.data(Uint8Array.of(j));
-  s.op(OP_CAT, OP_SWAP, OP_CAT, OP_SHA256).num(16).op(OP_SPLIT, OP_DROP);
-}
+// Shared 7-byte suffix for dynamically generated WOTS+ chain functions:
+// OP_CAT OP_SWAP OP_CAT OP_SHA256 <16> OP_SPLIT OP_DROP
+const WOTS_STEP_SUFFIX = new ScriptBuilder()
+  .op(OP_CAT, OP_SWAP, OP_CAT, OP_SHA256)
+  .num(16)
+  .op(OP_SPLIT, OP_DROP)
+  .toBytes();
 
-function defineWotsChainTable(s: ScriptBuilder): void {
-  // C_15: no-op
-  s.defineFn(encodeScriptNum(15), new ScriptBuilder(), "C_15");
-  // C_14..C_10
-  for (let k = 14; k >= 10; k--) {
-    const b = new ScriptBuilder();
-    for (let j = k; j < 15; j++) emitWotsChainStep(b, j);
-    s.defineFn(encodeScriptNum(k), b, `C_${k}`);
-  }
-  // C_9..C_5 -> jump to C_10
-  for (let k = 9; k >= 5; k--) {
-    const b = new ScriptBuilder();
-    for (let j = k; j < 10; j++) emitWotsChainStep(b, j);
-    b.invoke(encodeScriptNum(10), "C_10");
-    s.defineFn(encodeScriptNum(k), b, `C_${k}`);
-  }
-  // C_4..C_0 -> jump to C_5
-  for (let k = 4; k >= 0; k--) {
-    const b = new ScriptBuilder();
-    for (let j = k; j < 5; j++) emitWotsChainStep(b, j);
-    b.invoke(encodeScriptNum(5), "C_5");
-    s.defineFn(encodeScriptNum(k), b, `C_${k}`);
-  }
+function emitDynamicWotsChainTable(s: ScriptBuilder): void {
+  s.comment("=== Dynamic WOTS+ Hash-Chain Dispatch Table (Fn 0..15) ===");
+  s.data(WOTS_STEP_SUFFIX, "WOTS_STEP_SUFFIX");
+  s.num(0).op(OP_DUP).num(15).op(OP_DEFINE);
+  s.num(14);
+  s.op(OP_BEGIN);
+  s.data(Uint8Array.of(OP_OVER));
+  s.op(OP_OVER).num(80).op(OP_ADD);
+  s.op(OP_CAT);
+  s.num(3).op(OP_PICK, OP_CAT);
+  s.op(OP_ROT, OP_CAT);
+  s.op(OP_TUCK, OP_OVER, OP_DEFINE);
+  s.op(OP_1SUB, OP_DUP, OP_NOT);
+  s.op(OP_UNTIL);
+  s.op(OP_DROP, OP_SWAP);
+  s.data(Uint8Array.of(OP_OVER, 0x01, 0x00));
+  s.op(OP_SWAP, OP_CAT);
+  s.op(OP_SWAP, OP_CAT);
+  s.num(0).op(OP_DEFINE);
 }
 
 function buildFnMerkle(): ScriptBuilder {
@@ -438,14 +443,20 @@ function buildFnWots(): ScriptBuilder {
   return s;
 }
 
-function buildSlhDsaVerifyBody(): ScriptBuilder {
+function buildSlhDsaVerifyBody(skipLengthChecks: boolean): ScriptBuilder {
   const s = new ScriptBuilder();
   s.comment("=== SLH-DSA-SHA2-128s VERIFY ===");
-  s.op(OP_SWAP).op(OP_SIZE).num(32).op(OP_NUMEQUALVERIFY);
+  s.op(OP_SWAP);
+  if (!skipLengthChecks) {
+    s.op(OP_SIZE).num(32).op(OP_NUMEQUALVERIFY);
+  }
   s.num(16).op(OP_SPLIT);
   s.op(OP_DUP, OP_TOALTSTACK);
 
-  s.num(3).op(OP_ROLL).op(OP_SIZE).num(7856).op(OP_NUMEQUALVERIFY);
+  s.num(3).op(OP_ROLL);
+  if (!skipLengthChecks) {
+    s.op(OP_SIZE).num(7856).op(OP_NUMEQUALVERIFY);
+  }
   s.num(16).op(OP_SPLIT).num(2912).op(OP_SPLIT);
   s.op(OP_TOALTSTACK, OP_TOALTSTACK);
 
@@ -691,38 +702,73 @@ function buildBip143SighashCashTokens(): ScriptBuilder {
 
 export function buildSlhDsaCheckDataSigScript(): ScriptBuilder {
   const s = new ScriptBuilder();
-  defineWotsChainTable(s);
+  s.data(ZEROS_512, "VM_BUDGET_PAD").op(OP_DROP);
+  emitDynamicWotsChainTable(s);
   s.defineFn(FN_MERKLE, buildFnMerkle(), "MERKLE");
   s.defineFn(FN_WOTS, buildFnWots(), "WOTS");
-  s.raw(buildSlhDsaVerifyBody());
+  s.raw(buildSlhDsaVerifyBody(false));
   return s;
 }
 
+/**
+ * Compile the CHIP-2026-06 Hybrid secp256k1 + SLH-DSA-SHA2-128s P2SH32 redeemScript (1,570 B).
+ * Matches `buildVaultBitauthTemplate()` byte-for-byte.
+ */
 export function buildVaultRedeemScript(
-  pubkey32: Uint8Array,
-  _version: VaultScriptVersion = "v2-cashtokens"
+  compoundPubkey66: Uint8Array,
+  _version: VaultScriptVersion = "v3-hybrid-cashtokens"
 ): ScriptBuilder {
-  if (pubkey32.length !== 32) {
-    throw new Error(`SLH-DSA-SHA2-128s public key must be 32 bytes, got ${pubkey32.length}`);
-  }
+  parseHybridCompoundPubkey(compoundPubkey66);
+
   const s = new ScriptBuilder();
-  defineWotsChainTable(s);
+  // 512-byte extra VM budget inside redeemScript (immutable, non-malleable)
+  s.data(ZEROS_512, "VM_BUDGET_PAD").op(OP_DROP);
+
+  // 1. Parse CHIP-2026-06 compound sig & pubkey, verify secp256k1 leg first
+  s.comment("=== Parse CHIP-2026-06 Compound Sig & Verify secp256k1 Leg ===");
+  s.num(1).op(OP_SPLIT);
+  s.op(OP_SWAP).data(Uint8Array.of(0x00)).op(OP_CAT, OP_BIN2NUM);
+  s.op(OP_DUP).num(1).num(76).op(OP_WITHIN, OP_VERIFY);
+  s.op(OP_SPLIT);
+  s.op(OP_SIZE).num(7857).op(OP_NUMEQUALVERIFY);
+  s.num(7856).op(OP_SPLIT);
+  s.op(OP_DUP).data(Uint8Array.of(0x61)).op(OP_EQUALVERIFY);
+  s.op(OP_ROT, OP_SWAP, OP_CAT);
+
+  s.data(compoundPubkey66, "HYBRID_PK66");
+  s.op(OP_SIZE).num(66).op(OP_NUMEQUALVERIFY);
+  s.num(33).op(OP_SPLIT);
+  s.num(1).op(OP_SPLIT);
+  s.op(OP_SWAP).data(Uint8Array.of(0x08)).op(OP_EQUALVERIFY);
+  s.op(OP_TOALTSTACK, OP_CHECKSIGVERIFY, OP_FROMALTSTACK);
+
+  // 2. Dynamic WOTS+ chain dispatch table (Fn 0..15)
+  emitDynamicWotsChainTable(s);
+
+  // 3. Register SLH-DSA & BCH sighash subroutines (Fn 16..21)
   s.defineFn(FN_MERKLE, buildFnMerkle(), "MERKLE");
   s.defineFn(FN_WOTS, buildFnWots(), "WOTS");
   s.defineFn(FN_U32LE, buildFnU32Le(), "U32LE");
   s.defineFn(FN_CSIZE, buildFnCsize64(), "CSIZE64");
   s.defineFn(FN_TOKPREFIX, buildFnTokPrefix(), "TOKPREFIX");
   s.defineFn(FN_SER_TXOUT, buildFnSerTxOut(), "SER_TXOUT");
-  s.data(pubkey32, "SLHDSA_PK32");
+
+  // 4. Reconstruct BCH Sighash 0x61
   s.raw(buildBip143SighashCashTokens());
-  s.raw(buildSlhDsaVerifyBody());
+
+  // 5..8. Verify SLH-DSA-SHA2-128s leg (lengths already checked in Section 1)
+  s.raw(buildSlhDsaVerifyBody(true));
   return s;
 }
 
 export interface CompiledVaultContract {
   version: VaultScriptVersion;
-  pubkey32: Uint8Array;
-  pubkey32Hex: string;
+  compoundPubkey66: Uint8Array;
+  compoundPubkey66Hex: string;
+  secp256k1Pubkey33: Uint8Array;
+  secp256k1Pubkey33Hex: string;
+  slhdsaPubkey32: Uint8Array;
+  slhdsaPubkey32Hex: string;
   redeemScript: Uint8Array;
   redeemScriptHex: string;
   redeemScriptAsm: string;
@@ -738,23 +784,28 @@ export interface CompiledVaultContract {
 }
 
 export function compileVaultContract(
-  pubkey32: Uint8Array,
+  compoundPubkey66: Uint8Array,
   prefix: CashAddrPrefix = "bitcoincash",
-  version: VaultScriptVersion = "v2-cashtokens"
+  version: VaultScriptVersion = "v3-hybrid-cashtokens"
 ): CompiledVaultContract {
-  const builder = buildVaultRedeemScript(pubkey32, version);
+  const { secp256k1Pubkey33, slhdsaPubkey32 } = parseHybridCompoundPubkey(compoundPubkey66);
+  const builder = buildVaultRedeemScript(compoundPubkey66, version);
   const redeemScript = builder.toBytes();
   const redeemHash32 = hash256(redeemScript);
   const lockingScript = buildP2sh32LockingScript(redeemHash32);
   const cashAddr = encodeCashAddr(prefix, "p2sh", redeemHash32, false);
   const tokenCashAddr = encodeCashAddr(prefix, "p2sh", redeemHash32, true);
   const electrumScripthash = lockingScriptToElectrumScripthash(lockingScript);
-  // scriptSig = OP_PUSHDATA2 <7856> <sig> OP_PUSHDATA2 <len> <redeem>
-  const expectedScriptSigBytes = 3 + 7856 + 3 + redeemScript.length;
+  // scriptSig = OP_PUSHDATA2 <7922> <compoundSig> OP_PUSHDATA2 <len> <redeem>
+  const expectedScriptSigBytes = 3 + HYBRID_COMPOUND_SIG_SIZE + 3 + redeemScript.length;
   return {
     version,
-    pubkey32,
-    pubkey32Hex: bytesToHex(pubkey32),
+    compoundPubkey66: compoundPubkey66.slice(),
+    compoundPubkey66Hex: bytesToHex(compoundPubkey66),
+    secp256k1Pubkey33,
+    secp256k1Pubkey33Hex: bytesToHex(secp256k1Pubkey33),
+    slhdsaPubkey32,
+    slhdsaPubkey32Hex: bytesToHex(slhdsaPubkey32),
     redeemScript,
     redeemScriptHex: bytesToHex(redeemScript),
     redeemScriptAsm: builder.toAsm(),
@@ -770,10 +821,21 @@ export function compileVaultContract(
   };
 }
 
-/** Build minimal push-only P2SH32 scriptSig: <7856-byte SLH-DSA sig> <redeemScript>. */
-export function buildVaultScriptSig(sig7856: Uint8Array, redeemScript: Uint8Array): Uint8Array {
-  if (sig7856.length !== 7856) {
-    throw new Error(`Expected 7856-byte SLH-DSA signature, got ${sig7856.length}`);
+/**
+ * Build minimal push-only P2SH32 scriptSig for Schnorr-only hybrid spends:
+ *   <7,922-byte CHIP-2026-06 compound sig> <redeemScript>
+ */
+export function buildVaultScriptSig(
+  compoundSig7922: Uint8Array,
+  redeemScript: Uint8Array
+): Uint8Array {
+  if (compoundSig7922.length !== HYBRID_COMPOUND_SIG_SIZE) {
+    throw new Error(
+      `Expected ${HYBRID_COMPOUND_SIG_SIZE}-byte Schnorr+SLH-DSA compound signature, got ${compoundSig7922.length}`
+    );
   }
-  return concatBytes(encodeMinimalPush(sig7856), encodeMinimalPush(redeemScript));
+  if (compoundSig7922[0] !== SCHNORR_SIG_SIZE || compoundSig7922[HYBRID_COMPOUND_SIG_SIZE - 1] !== 0x61) {
+    throw new Error("Invalid Schnorr-only CHIP-2026-06 compound signature framing (expected 0x40 ... 0x61)");
+  }
+  return concatBytes(encodeMinimalPush(compoundSig7922), encodeMinimalPush(redeemScript));
 }

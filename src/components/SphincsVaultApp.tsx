@@ -50,7 +50,7 @@ import {
 } from "@/lib/bch/bcmr";
 import {
   type CachedPublicVault,
-  type EncryptedVaultBackupV1,
+  type EncryptedVaultBackupV2,
   type VaultRecord,
   rehydrateCachedPublicVault,
   toCachedPublicVault,
@@ -65,7 +65,7 @@ import { ScriptInspectorTab } from "./ScriptInspectorTab";
 
 type VaultWorkspaceTab = "deposit" | "withdraw" | "activity" | "script";
 
-const PUBLIC_CACHE_KEY = "sphincs_vault_public_cache_v1";
+const PUBLIC_CACHE_KEY = "sphincs_vault_public_cache_v3";
 const BCMR_PREFS_KEY = "sphincsvault_bcmr_prefs_v1";
 const DISCOVERY_GAP_LIMIT = 3;
 const MAX_DISCOVERY_INDEX = 256;
@@ -236,7 +236,7 @@ export function SphincsVaultApp() {
       }
       const all = JSON.parse(raw) as Array<CachedPublicVault & { version?: string }>;
       const forNet = all
-        .filter((v) => v.network === network && v.version === "v2-cashtokens")
+        .filter((v) => v.network === network && v.version === "v3-hybrid-cashtokens")
         .map((c) => rehydrateCachedPublicVault(c));
       setVaults(forNet);
       setActiveVaultId((prev) =>
@@ -252,7 +252,7 @@ export function SphincsVaultApp() {
     try {
       const raw = localStorage.getItem(PUBLIC_CACHE_KEY);
       const existing: Array<CachedPublicVault & { version?: string }> = raw ? JSON.parse(raw) : [];
-      const others = existing.filter((v) => v.network !== net && v.version === "v2-cashtokens");
+      const others = existing.filter((v) => v.network !== net && v.version === "v3-hybrid-cashtokens");
       const merged = [...others, ...nextVaults.map(toCachedPublicVault)];
       localStorage.setItem(PUBLIC_CACHE_KEY, JSON.stringify(merged));
     } catch {
@@ -437,7 +437,7 @@ export function SphincsVaultApp() {
 
         batch = await getVaultWorker().deriveBatch({
           network: session.network,
-          version: "v2-cashtokens",
+          version: "v3-hybrid-cashtokens",
           startIndex: nextStart,
           count: DISCOVERY_GAP_LIMIT,
           onProgress: (p) => {
@@ -483,7 +483,7 @@ export function SphincsVaultApp() {
         signatureBase64,
         quantumPassphrase: passphrase,
         network: targetNet,
-        version: "v2-cashtokens",
+        version: "v3-hybrid-cashtokens",
         startIndex: 0,
         count: DISCOVERY_GAP_LIMIT,
         onProgress: (p) => {
@@ -524,7 +524,7 @@ export function SphincsVaultApp() {
         mnemonic,
         passphrase,
         network: targetNet,
-        version: "v2-cashtokens",
+        version: "v3-hybrid-cashtokens",
         startIndex: 0,
         count: DISCOVERY_GAP_LIMIT,
         onProgress: (p) => {
@@ -569,7 +569,7 @@ export function SphincsVaultApp() {
       const nextIdx = maxIndex + 1;
       const derived = await getVaultWorker().deriveBatch({
         network: masterSession.network,
-        version: "v2-cashtokens",
+        version: "v3-hybrid-cashtokens",
         startIndex: nextIdx,
         count: 1,
         onProgress: (p) => {
@@ -614,15 +614,22 @@ export function SphincsVaultApp() {
     toast.success(`Switched to ${BCH_NETWORKS[network].name} & loaded ${target.label}`);
   }, [pendingWatchVault, network, fulcrumUrl, mergeVaults, syncVaultsChainData]);
 
-  const handleImportSecret = async (params: { seckeyOrSeedHex: string; label?: string }) => {
+  const handleImportSecret = async (params: {
+    combinedSecretHex?: string;
+    secp256k1PrivKeyHex?: string;
+    slhdsaSeckeyOrSeedHex?: string;
+    label?: string;
+  }) => {
     const gen = sessionGenRef.current;
     const targetNet = network;
     setIsDeriving(true);
     try {
       const rec = await getVaultWorker().importSecret({
-        seckeyOrSeedHex: params.seckeyOrSeedHex,
+        combinedSecretHex: params.combinedSecretHex,
+        secp256k1PrivKeyHex: params.secp256k1PrivKeyHex,
+        slhdsaSeckeyOrSeedHex: params.slhdsaSeckeyOrSeedHex,
         network: targetNet,
-        version: "v2-cashtokens",
+        version: "v3-hybrid-cashtokens",
         label: params.label,
         onProgress: (p) => {
           if (sessionGenRef.current === gen) setDeriveProgress(p);
@@ -644,7 +651,7 @@ export function SphincsVaultApp() {
   };
 
   const handleImportEncryptedBackup = async (params: {
-    backup: EncryptedVaultBackupV1;
+    backup: EncryptedVaultBackupV2;
     backupPassphrase: string;
     labelOverride?: string;
   }) => {
@@ -704,14 +711,16 @@ export function SphincsVaultApp() {
       setBackupConfirmPass("");
       setBackupModalOpen(true);
     } else {
-      downloadJson(`sphincs-vault-watch-${active.pubkey32Hex.slice(0, 10)}.json`, {
-        format: "bch-sphincs-vault-watch-v1",
+      downloadJson(`sphincs-vault-watch-${active.compoundPubkey66Hex.slice(0, 10)}.json`, {
+        format: "bch-sphincs-vault-watch-v2",
         exportedAt: new Date().toISOString(),
         network: active.network,
         version: active.version,
         label: active.label,
         index: active.index,
-        pubkey32Hex: active.pubkey32Hex,
+        compoundPubkey66Hex: active.compoundPubkey66Hex,
+        secp256k1Pubkey33Hex: active.secp256k1Pubkey33Hex,
+        slhdsaPubkey32Hex: active.slhdsaPubkey32Hex,
         cashAddr: active.cashAddr,
         tokenCashAddr: active.tokenCashAddr,
         redeemScriptHex: active.redeemScriptHex,
@@ -737,7 +746,10 @@ export function SphincsVaultApp() {
         vaultId: active.id,
         backupPassphrase: backupPass,
       });
-      downloadJson(`sphincs-vault-encrypted-${active.pubkey32Hex.slice(0, 10)}.json`, encrypted);
+      downloadJson(
+        `sphincs-vault-encrypted-${active.compoundPubkey66Hex.slice(0, 10)}.json`,
+        encrypted
+      );
       setBackupPass("");
       setBackupConfirmPass("");
       setBackupModalOpen(false);
@@ -1414,7 +1426,7 @@ export function SphincsVaultApp() {
       {/* Minimal Footer */}
       <footer className="relative z-10 mt-8 border-t border-white/10 bg-[#070B14]/80">
         <div className="mx-auto flex max-w-4xl items-center justify-between gap-2 px-4 py-4 text-xs text-[#9EB0CE] sm:px-6">
-          <span>SphincsVault · FIPS 205 SLH-DSA-128s · Zero secp256k1</span>
+          <span>SphincsVault · CHIP-2026-06 Hybrid Schnorr + SLH-DSA-128s</span>
           <span className="font-mono">sphincsvault.cash</span>
         </div>
       </footer>

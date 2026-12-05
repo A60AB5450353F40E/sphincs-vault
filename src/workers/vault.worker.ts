@@ -13,7 +13,7 @@ import type { CashAddrPrefix } from "../lib/bch/cashaddr";
 import type { BchNetworkId } from "../lib/network/config";
 import type { FulcrumTokenData, FulcrumUtxo } from "../lib/network/fulcrum";
 import {
-  type EncryptedVaultBackupV1,
+  type EncryptedVaultBackupV2,
   type VaultRecord,
   computeWalletAnchor,
   decryptVaultBackup,
@@ -46,7 +46,7 @@ export interface SerializableVaultSpendUtxo {
   valueSat: string;
   lockingScriptHex: string;
   redeemScriptHex: string;
-  pubkey32Hex: string;
+  compoundPubkey66Hex: string;
   version: VaultScriptVersion;
   token?: FulcrumTokenData;
 }
@@ -91,7 +91,9 @@ export type VaultWorkerRequest =
   | {
       id: number;
       type: "import_secret";
-      seckeyOrSeedHex: string;
+      combinedSecretHex?: string;
+      secp256k1PrivKeyHex?: string;
+      slhdsaSeckeyOrSeedHex?: string;
       network: BchNetworkId;
       version: VaultScriptVersion;
       label?: string;
@@ -99,7 +101,7 @@ export type VaultWorkerRequest =
   | {
       id: number;
       type: "import_encrypted_backup";
-      backup: EncryptedVaultBackupV1;
+      backup: EncryptedVaultBackupV2;
       backupPassphrase: string;
       expectedNetwork: BchNetworkId;
       labelOverride?: string;
@@ -179,7 +181,7 @@ export type VaultWorkerResponse =
   | {
       id: number;
       type: "export_backup_result";
-      backup: EncryptedVaultBackupV1;
+      backup: EncryptedVaultBackupV2;
     }
   | {
       id: number;
@@ -224,8 +226,9 @@ interface WorkerMasterSession {
 
 interface WorkerVaultSecret {
   record: VaultRecord;
-  secretKey: Uint8Array;
-  seed48?: Uint8Array;
+  secp256k1PrivKey: Uint8Array;
+  slhdsaSecretKey: Uint8Array;
+  slhdsaSeed48?: Uint8Array;
 }
 
 let activeSession: WorkerMasterSession | null = null;
@@ -238,11 +241,16 @@ function clearMasterSession(): void {
   }
 }
 
+function wipeEntry(entry: WorkerVaultSecret): void {
+  entry.secp256k1PrivKey.fill(0);
+  entry.slhdsaSecretKey.fill(0);
+  entry.slhdsaSeed48?.fill(0);
+}
+
 function zeroAndClearAllSecrets(): void {
   clearMasterSession();
   for (const entry of vaultSecrets.values()) {
-    entry.secretKey.fill(0);
-    entry.seed48?.fill(0);
+    wipeEntry(entry);
   }
   vaultSecrets.clear();
 }
@@ -263,7 +271,7 @@ function deriveAndStoreBatch(
     post({
       id,
       type: "progress",
-      stage: `Deriving SLH-DSA-128s Vault #${idx} (${i + 1}/${count})`,
+      stage: `Deriving Hybrid Vault #${idx} (${i + 1}/${count})`,
       fraction: 0.25 + (i / Math.max(count, 1)) * 0.72,
     });
     const derived = deriveDeterministicVault({
@@ -275,10 +283,7 @@ function deriveAndStoreBatch(
       quantumSafe: session.quantumSafe,
     });
     const existing = vaultSecrets.get(derived.record.id);
-    if (existing) {
-      existing.secretKey.fill(0);
-      existing.seed48?.fill(0);
-    }
+    if (existing) wipeEntry(existing);
     vaultSecrets.set(derived.record.id, derived);
     vaults.push(derived.record);
   }
@@ -368,22 +373,21 @@ self.onmessage = async (event: MessageEvent<VaultWorkerRequest>) => {
       post({
         id: req.id,
         type: "progress",
-        stage: "Validating SLH-DSA-SHA2-128s secret key (re-deriving PK.root)…",
+        stage: "Validating secp256k1 + SLH-DSA-SHA2-128s secret keys…",
         fraction: 0.35,
       });
       const imported = importSpendableVault({
-        seckeyOrSeedHex: req.seckeyOrSeedHex,
+        combinedSecretHex: req.combinedSecretHex,
+        secp256k1PrivKeyHex: req.secp256k1PrivKeyHex,
+        slhdsaSeckeyOrSeedHex: req.slhdsaSeckeyOrSeedHex,
         network: req.network,
         version: req.version,
         label: req.label,
       });
       const existing = vaultSecrets.get(imported.record.id);
-      if (existing) {
-        existing.secretKey.fill(0);
-        existing.seed48?.fill(0);
-      }
+      if (existing) wipeEntry(existing);
       vaultSecrets.set(imported.record.id, imported);
-      post({ id: req.id, type: "progress", stage: "Secret key validated & isolated in worker", fraction: 1.0 });
+      post({ id: req.id, type: "progress", stage: "Hybrid keys validated & isolated in worker", fraction: 1.0 });
       post({ id: req.id, type: "import_secret_result", vault: imported.record });
       return;
     }
@@ -392,11 +396,11 @@ self.onmessage = async (event: MessageEvent<VaultWorkerRequest>) => {
       post({
         id: req.id,
         type: "progress",
-        stage: "Decrypting AES-256-GCM vault backup (scrypt N=32768)…",
+        stage: "Decrypting AES-256-GCM hybrid vault backup (scrypt N=32768)…",
         fraction: 0.25,
       });
-      if (req.backup.version !== "v2-cashtokens") {
-        throw new Error("Legacy v1 vault backups are no longer supported in this app.");
+      if (req.backup.version !== "v3-hybrid-cashtokens") {
+        throw new Error("Only v3-hybrid-cashtokens vault backups are supported.");
       }
       if (req.backup.network !== req.expectedNetwork) {
         throw new Error(
@@ -407,25 +411,22 @@ self.onmessage = async (event: MessageEvent<VaultWorkerRequest>) => {
       post({
         id: req.id,
         type: "progress",
-        stage: "Validating decrypted SLH-DSA-SHA2-128s secret key…",
+        stage: "Validating decrypted secp256k1 + SLH-DSA-SHA2-128s keys…",
         fraction: 0.65,
       });
       const imported = importSpendableVault({
-        seckeyOrSeedHex: decrypted.seckeyHex,
+        secp256k1PrivKeyHex: decrypted.secp256k1PrivKeyHex,
+        slhdsaSeckeyOrSeedHex: decrypted.slhdsaSeckeyHex,
         network: decrypted.network,
         version: decrypted.version,
         label: req.labelOverride || decrypted.label,
       });
-      if (imported.record.pubkey32Hex !== decrypted.pubkey32Hex) {
-        imported.secretKey.fill(0);
-        imported.seed48?.fill(0);
-        throw new Error("Decrypted secret key does not match backup public key");
+      if (imported.record.compoundPubkey66Hex !== decrypted.compoundPubkey66Hex) {
+        wipeEntry(imported);
+        throw new Error("Decrypted secret keys do not match backup compound public key");
       }
       const existing = vaultSecrets.get(imported.record.id);
-      if (existing) {
-        existing.secretKey.fill(0);
-        existing.seed48?.fill(0);
-      }
+      if (existing) wipeEntry(existing);
       vaultSecrets.set(imported.record.id, imported);
       post({ id: req.id, type: "import_secret_result", vault: imported.record });
       return;
@@ -444,8 +445,9 @@ self.onmessage = async (event: MessageEvent<VaultWorkerRequest>) => {
       });
       const backup = await encryptVaultBackup({
         record: entry.record,
-        secretKey: entry.secretKey,
-        seed48: entry.seed48,
+        secp256k1PrivKey: entry.secp256k1PrivKey,
+        slhdsaSecretKey: entry.slhdsaSecretKey,
+        slhdsaSeed48: entry.slhdsaSeed48,
         backupPassphrase: req.backupPassphrase,
       });
       post({ id: req.id, type: "export_backup_result", backup });
@@ -460,7 +462,10 @@ self.onmessage = async (event: MessageEvent<VaultWorkerRequest>) => {
             `Vault ${u.vaultId} is locked — unlock your session in memory to sign spends.`
           );
         }
-        if (entry.record.pubkey32Hex !== u.pubkey32Hex || entry.record.version !== u.version) {
+        if (
+          entry.record.compoundPubkey66Hex !== u.compoundPubkey66Hex ||
+          entry.record.version !== u.version
+        ) {
           throw new Error("Vault identity mismatch between UI request and worker key store");
         }
         return {
@@ -469,8 +474,9 @@ self.onmessage = async (event: MessageEvent<VaultWorkerRequest>) => {
           valueSat: BigInt(u.valueSat),
           lockingScriptHex: u.lockingScriptHex,
           redeemScriptHex: u.redeemScriptHex,
-          seckeyHex: bytesToHex(entry.secretKey),
-          pubkey32Hex: u.pubkey32Hex,
+          secp256k1PrivKeyHex: bytesToHex(entry.secp256k1PrivKey),
+          slhdsaSeckeyHex: bytesToHex(entry.slhdsaSecretKey),
+          compoundPubkey66Hex: u.compoundPubkey66Hex,
           version: u.version,
           token: u.token,
         };

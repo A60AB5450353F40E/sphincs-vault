@@ -9,7 +9,7 @@ import type {
 import type { CashAddrPrefix } from "../bch/cashaddr";
 import type { BchNetworkId } from "../network/config";
 import type { FulcrumTokenData, FulcrumUtxo } from "../network/fulcrum";
-import type { EncryptedVaultBackupV1, VaultRecord } from "./public";
+import type { EncryptedVaultBackupV2, VaultRecord } from "./public";
 import type { VaultScriptVersion } from "./script";
 import type { SignedVaultTransaction } from "./transactions";
 import type { LibauthTxVerificationResult } from "./vm";
@@ -119,7 +119,9 @@ class VaultWorkerClient {
   }
 
   async importSecret(params: {
-    seckeyOrSeedHex: string;
+    combinedSecretHex?: string;
+    secp256k1PrivKeyHex?: string;
+    slhdsaSeckeyOrSeedHex?: string;
     network: BchNetworkId;
     version: VaultScriptVersion;
     label?: string;
@@ -132,7 +134,7 @@ class VaultWorkerClient {
   }
 
   async importEncryptedBackup(params: {
-    backup: EncryptedVaultBackupV1;
+    backup: EncryptedVaultBackupV2;
     backupPassphrase: string;
     expectedNetwork: BchNetworkId;
     labelOverride?: string;
@@ -148,7 +150,7 @@ class VaultWorkerClient {
     vaultId: string;
     backupPassphrase: string;
     onProgress?: (p: VaultCryptoProgress) => void;
-  }): Promise<EncryptedVaultBackupV1> {
+  }): Promise<EncryptedVaultBackupV2> {
     const { onProgress, ...rest } = params;
     const res = await this.run({ type: "export_encrypted_backup", ...rest }, onProgress);
     if (res.type !== "export_backup_result") throw new Error(`Unexpected response: ${res.type}`);

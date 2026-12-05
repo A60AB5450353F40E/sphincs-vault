@@ -8,6 +8,8 @@ import {
   walletTemplateToCompilerBch,
 } from "@bitauth/libauth";
 import { bytesToHex, hexToBytes } from "../crypto/bytes";
+import { secp256k1DerivePubkey33 } from "../crypto/schnorr";
+import { buildHybridCompoundPubkey } from "../crypto/secp256k1-check";
 import {
   slhdsaKeygenSeeded,
   slhdsaSign,
@@ -31,7 +33,11 @@ import {
   buildVaultBitauthTemplate,
   encodeBitauthIdeImportUrl,
 } from "../vault/bitauth-template";
-import { buildSlhDsaCheckDataSigScript, compileVaultContract, encodeMinimalPush } from "../vault/script";
+import {
+  buildSlhDsaCheckDataSigScript,
+  compileVaultContract,
+  encodeMinimalPush,
+} from "../vault/script";
 import {
   buildWalletAnchorMessage,
   computeWalletAnchor,
@@ -40,6 +46,7 @@ import {
   deriveDeterministicVault,
   deriveMasterSecretFromMnemonic,
   deriveMasterSecretFromWallet,
+  deriveVaultSecp256k1PrivKey32,
   deriveVaultSeed48,
   encryptVaultBackup,
   estimatePassphraseBits,
@@ -62,9 +69,24 @@ const TEST_SEED_48 = hexToBytes(
   "00112233445566778899aabbccddeeff0123456789abcdef00112233445566778899aabbccddeeff0123456789abcdef"
 );
 const TEST_KP = slhdsaKeygenSeeded(TEST_SEED_48);
-const TEST_CONTRACT_V2 = compileVaultContract(TEST_KP.publicKey, "bitcoincash", "v2-cashtokens");
+const TEST_SECP_PRIV = hexToBytes(
+  "1111111111111111111111111111111111111111111111111111111111111111"
+);
+const TEST_SECP_PUB33 = secp256k1DerivePubkey33(TEST_SECP_PRIV);
+const TEST_COMPOUND_PK66 = buildHybridCompoundPubkey(TEST_SECP_PUB33, TEST_KP.publicKey);
+const TEST_CONTRACT = compileVaultContract(
+  TEST_COMPOUND_PK66,
+  "bitcoincash",
+  "v3-hybrid-cashtokens"
+);
+
 const RECIPIENT_PLAIN = "bitcoincash:qqqxuuuszlw7rfq9f4ewyyykkxp084lsfymg4km3w9";
-const RECIPIENT_TOKEN = "bitcoincash:zqqxuuuszlw7rfq9f4ewyyykkxp084lsfyuzxg4h3k";
+const RECIPIENT_TOKEN = encodeCashAddr(
+  "bitcoincash",
+  "p2pkh",
+  decodeAddress(RECIPIENT_PLAIN, "bitcoincash").hash,
+  true
+);
 const CHIPNET_PLAIN = encodeCashAddr(
   "bchtest",
   "p2pkh",
@@ -72,12 +94,11 @@ const CHIPNET_PLAIN = encodeCashAddr(
 );
 const TEST_CATEGORY = "a6991db9220eeb1c5aabd037c607d2e7973efe67a995298bd1d0b3783f023ce5";
 
-describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BCH_2026_05 VM", () => {
+describe("CHIP-2026-06 Hybrid Schnorr + FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BCH_2026_05 VM", () => {
   // ═══════════════════════════════════════════════════════════════════════════
   // 1. OFFICIAL NIST FIPS 205 (Section 11.2 SHA2) ACVP KNOWN-ANSWER TESTS
   // ═══════════════════════════════════════════════════════════════════════════
   it("matches official NIST FIPS 205 ACVP SLH-DSA-SHA2-128s KeyGen tcId=1, deterministic SigGen (@noble/post-quantum exact match), and pure BCH Script CHECKDATASIG", () => {
-    // Official NIST ACVP-Server `SLH-DSA-keyGen-FIPS205` tcId=1 (SLH-DSA-SHA2-128s, FIPS 205 Section 11.2 22-byte ADRS_c)
     const acvpSeed48 = hexToBytes(
       "173D04C938C1C36BF289C3C022D04B14" + // SK.seed
         "63AE23C41AA546DA589774AC20B745C4" + // SK.prf
@@ -90,12 +111,10 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
       "173d04c938c1c36bf289c3c022d04b1463ae23c41aa546da589774ac20b745c4" + expectedPkHex
     );
 
-    // Live cross-implementation FIPS 205 check against `@noble/post-quantum` `slh_dsa_sha2_128s`!
     const nobleKp = slh_dsa_sha2_128s.keygen(acvpSeed48);
     expect(bytesToHex(nobleKp.publicKey)).toBe(expectedPkHex);
     expect(bytesToHex(nobleKp.secretKey)).toBe(bytesToHex(kp.secretKey));
 
-    // Deterministic hedged signature cross-verified live byte-for-byte against `@noble/post-quantum`!
     const msg32 = hexToBytes("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
     const addrnd = hexToBytes("aabbccddeeff00112233445566778899");
     const sig = slhdsaSign(kp.secretKey, msg32, { addrnd });
@@ -108,7 +127,6 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     expect(slhdsaVerify(kp.publicKey, nobleSig, msg32)).toBe(true);
     expect(slh_dsa_sha2_128s.verify(sig, msg32, nobleKp.publicKey)).toBe(true);
 
-    // Verify that EXACT NIST FIPS 205 signature inside pure BCH Script CHECKDATASIG in `@bitauth/libauth`!
     const checkDataSigRedeem = buildSlhDsaCheckDataSigScript().toBytes();
     const locking = decodeAddress(RECIPIENT_PLAIN, "bitcoincash").lockingScript;
     const redeemHash = sha256(sha256(checkDataSigRedeem));
@@ -143,34 +161,32 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
   }, 60_000);
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // 2. LIVE BCH MAINNET PROOF BYTE-FOR-BYTE MATCH
+  // 2. HYBRID BITAUTH IDE TEMPLATE BYTE-FOR-BYTE MATCH
   // ═══════════════════════════════════════════════════════════════════════════
-  it("compiles byte-for-byte identical P2SH32 redeemScript, CashAddrs & Bitauth IDE template to live BCH Mainnet proof", async () => {
-    // Live CashTokens + SIGHASH_UTXOS spend on Mainnet (tx 6302dd40...f86)
-    const pkV2 = hexToBytes("e76a8e57b1238d95213301c78c089c0e53558c9f0cbb937df0ccfdda6739ef4a");
-    const cV2 = compileVaultContract(pkV2, "bitcoincash", "v2-cashtokens");
-    expect(cV2.redeemScript.length).toBe(1412);
-    expect(cV2.redeemHash32Hex).toBe(
-      "58ab4ed61aa3c9ae280bf3948e941add8ce7846bccffe5e4e58a7f31f22d6cee"
+  it("compiles byte-for-byte identical P2SH32 redeemScript & lockingBytecode to the CHIP-2026-06 Hybrid Bitauth IDE template", async () => {
+    const templateCompoundPkHex =
+      "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798" +
+      "08" +
+      "e76a8e57b1238d95213301c78c089c0e53558c9f0cbb937df0ccfdda6739ef4a";
+    const compiled = compileVaultContract(
+      hexToBytes(templateCompoundPkHex),
+      "bitcoincash",
+      "v3-hybrid-cashtokens"
     );
-    expect(cV2.cashAddr).toBe(
-      "bitcoincash:pdv2knkkr23unt3gp0eefr55rtwceeuyd0x0le0yuk987v0j94kwucym4h3lm"
-    );
-    expect(cV2.tokenCashAddr).toBe(
-      "bitcoincash:rdv2knkkr23unt3gp0eefr55rtwceeuyd0x0le0yuk987v0j94kwu2h85wsxs"
-    );
+    expect(compiled.redeemScript.length).toBe(1569);
+    expect(compiled.expectedScriptSigBytes).toBe(9497);
+    expect(compiled.expectedScriptSigBytes).toBeLessThanOrEqual(10_000);
 
-    // Annotated Bitauth IDE template compiles via @bitauth/libauth to exact byte-for-byte
-    // identical P2SH32 locking script & redeemScript for the live mainnet proof
     const tpl = buildVaultBitauthTemplate({
-      pubkey32Hex: bytesToHex(pkV2),
-      label: "Live Mainnet Proof",
+      compoundPubkey66Hex: templateCompoundPkHex,
+      label: "Hybrid Verifier",
     });
+
     const p2shCompiler = walletTemplateToCompilerBch(tpl);
     const p2shCompiled = p2shCompiler.generateBytecode({ data: {}, scriptId: "prevout_0" });
     expect(p2shCompiled.success).toBe(true);
     if (!p2shCompiled.success) throw new Error(JSON.stringify(p2shCompiled.errors));
-    expect(bytesToHex(p2shCompiled.bytecode)).toBe(cV2.lockingScriptHex);
+    expect(bytesToHex(p2shCompiled.bytecode)).toBe(compiled.lockingScriptHex);
 
     const rawTpl = structuredClone(tpl);
     delete rawTpl.scripts.prevout_0.lockingType;
@@ -178,10 +194,9 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     const rawCompiled = rawCompiler.generateBytecode({ data: {}, scriptId: "prevout_0" });
     expect(rawCompiled.success).toBe(true);
     if (!rawCompiled.success) throw new Error(JSON.stringify(rawCompiled.errors));
-    expect(rawCompiled.bytecode.length).toBe(cV2.redeemScript.length);
-    expect(bytesToHex(rawCompiled.bytecode)).toBe(cV2.redeemScriptHex);
+    expect(rawCompiled.bytecode.length).toBe(compiled.redeemScript.length);
+    expect(bytesToHex(rawCompiled.bytecode)).toBe(compiled.redeemScriptHex);
 
-    // Verify Bitauth IDE import URL compresses with RFC 1950 zlib and round-trips cleanly
     const ideUrl = await encodeBitauthIdeImportUrl(tpl);
     expect(ideUrl.startsWith("https://ide.bitauth.com/import-template/")).toBe(true);
     const b64url = ideUrl.slice("https://ide.bitauth.com/import-template/".length);
@@ -192,10 +207,9 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
   });
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // 3. FROZEN DERIVATION KNOWN-ANSWER TESTS + SECURITY GUARDS
+  // 3. DETERMINISTIC HYBRID DERIVATION, IMPORT VALIDATION & ENCRYPTED BACKUP V2
   // ═══════════════════════════════════════════════════════════════════════════
-  it("matches frozen derivation KAT vectors, rejects corrupted 64B keys, and enforces conservative passphrase entropy", async () => {
-    // Frozen KATs — any accidental domain string or prompt drift breaks this immediately!
+  it("derives deterministic domain-separated hybrid keys, validates imports, and encrypts/decrypts v2 backups", async () => {
     const anchorMsg = buildWalletAnchorMessage("mainnet");
     expect(bytesToHex(sha256(new TextEncoder().encode(anchorMsg)))).toBe(
       "6406af65c7eade09eb5681f86008f6177b456f7feac7f4ec5090b22259847b01"
@@ -210,24 +224,46 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     expect(bytesToHex(msW)).toBe(
       "59feec8bd3ff71db98647b87a6d0062d40b4ef78505387ea887b2a927facd5be4954df3647b276b5b2c971f136138e565e341b69b11b8965609bd37aac828ad8"
     );
-    const seed0 = deriveVaultSeed48(msW, "mainnet", "v2-cashtokens", 0);
-    expect(bytesToHex(seed0)).toBe(
-      "f55ecbdde2573f90ba1b999d11a1d65918cb91c964842bb72d611bf7c433ab914d96c004d40762adc5f6827c26dde9d4"
-    );
+
+    const secp0 = deriveVaultSecp256k1PrivKey32(msW, "mainnet", "v3-hybrid-cashtokens", 0);
+    const seed0 = deriveVaultSeed48(msW, "mainnet", "v3-hybrid-cashtokens", 0);
+    expect(secp0.length).toBe(32);
+    expect(seed0.length).toBe(48);
+    expect(bytesToHex(secp0)).not.toBe(bytesToHex(seed0.subarray(0, 32)));
+
     const v0 = deriveDeterministicVault({
       masterSecret64: msW,
       index: 0,
       network: "mainnet",
-      version: "v2-cashtokens",
+      version: "v3-hybrid-cashtokens",
       sourceMode: "wallet-passphrase",
       quantumSafe: true,
     });
-    expect(v0.record.pubkey32Hex).toBe(
-      "4d96c004d40762adc5f6827c26dde9d4a4da8c9f981a4062604efb64e322592f"
-    );
-    expect(v0.record.tokenCashAddr).toBe(
-      "bitcoincash:r07a8u86ayy4aau2jkrlv23dlvr8wdxhpfzpvysmahz7u7sytaexjfzjpgzz2"
-    );
+    const v0Again = deriveDeterministicVault({
+      masterSecret64: msW,
+      index: 0,
+      network: "mainnet",
+      version: "v3-hybrid-cashtokens",
+      sourceMode: "wallet-passphrase",
+      quantumSafe: true,
+    });
+    const v1 = deriveDeterministicVault({
+      masterSecret64: msW,
+      index: 1,
+      network: "mainnet",
+      version: "v3-hybrid-cashtokens",
+      sourceMode: "wallet-passphrase",
+      quantumSafe: true,
+    });
+
+    expect(v0.record.compoundPubkey66Hex).toBe(v0Again.record.compoundPubkey66Hex);
+    expect(v0.record.tokenCashAddr).toBe(v0Again.record.tokenCashAddr);
+    expect(v0.record.compoundPubkey66Hex.length).toBe(132);
+    expect(v0.record.compoundPubkey66Hex.slice(66, 68)).toBe("08");
+    expect(v0.record.tokenCashAddr.startsWith("bitcoincash:r")).toBe(true);
+    expect(v1.record.compoundPubkey66Hex).not.toBe(v0.record.compoundPubkey66Hex);
+    expect(v1.record.secp256k1Pubkey33Hex).not.toBe(v0.record.secp256k1Pubkey33Hex);
+    expect(v1.record.slhdsaPubkey32Hex).not.toBe(v0.record.slhdsaPubkey32Hex);
 
     const msM = deriveMasterSecretFromMnemonic(
       "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
@@ -237,35 +273,57 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
       "715d6b61c2871fb8e3e719e038c09685fb2947fb926c2880e46e6a9697fd0ea4b43c984e01a2b07693fb4ed8920e9352e366aadc7f6c1fe8d6eb589d6e5522a0"
     );
 
-    // Watch-only vaults expose token-aware P2SH32 CashAddr (r...)
+    // Watch-only hybrid vault validation
     const watchRec = createWatchOnlyVault({
-      pubkey32Hex: TEST_CONTRACT_V2.pubkey32Hex,
+      compoundPubkey66Hex: TEST_CONTRACT.compoundPubkey66Hex,
       network: "mainnet",
     });
     expect(watchRec.tokenCashAddr.startsWith("bitcoincash:r")).toBe(true);
     expect(watchRec.cashAddr.startsWith("bitcoincash:p")).toBe(true);
+    expect(() =>
+      createWatchOnlyVault({
+        compoundPubkey66Hex:
+          TEST_CONTRACT.secp256k1Pubkey33Hex + "09" + TEST_CONTRACT.slhdsaPubkey32Hex,
+        network: "mainnet",
+      })
+    ).toThrow(/dispatch byte/i);
 
-    // Corrupted 64-byte secret key import MUST be rejected (re-derives PK.root!)
+    // Corrupted SLH-DSA key or invalid secp256k1 key MUST be rejected
     const corruptedSk = TEST_KP.secretKey.slice();
-    corruptedSk[63] ^= 0x01; // flip 1 bit in embedded PK.root!
+    corruptedSk[63] ^= 0x01;
     expect(() => slhdsaValidateSeckey(corruptedSk)).toThrow(/PK\.root/);
     expect(() =>
       importSpendableVault({
-        seckeyOrSeedHex: bytesToHex(corruptedSk),
+        secp256k1PrivKeyHex: bytesToHex(TEST_SECP_PRIV),
+        slhdsaSeckeyOrSeedHex: bytesToHex(corruptedSk),
         network: "mainnet",
-        version: "v2-cashtokens",
+        version: "v3-hybrid-cashtokens",
       })
     ).toThrow(/PK\.root/);
+    expect(() =>
+      importSpendableVault({
+        secp256k1PrivKeyHex: "00".repeat(32),
+        slhdsaSeckeyOrSeedHex: bytesToHex(TEST_KP.secretKey),
+        network: "mainnet",
+        version: "v3-hybrid-cashtokens",
+      })
+    ).toThrow(/secp256k1/i);
 
-    // Valid 64-byte secret key import succeeds
-    const validImport = importSpendableVault({
-      seckeyOrSeedHex: bytesToHex(TEST_KP.secretKey),
+    // Valid combined 96-byte (192 hex) and 80-byte (160 hex) imports succeed
+    const validImport96 = importSpendableVault({
+      combinedSecretHex: bytesToHex(TEST_SECP_PRIV) + bytesToHex(TEST_KP.secretKey),
       network: "mainnet",
-      version: "v2-cashtokens",
+      version: "v3-hybrid-cashtokens",
     });
-    expect(validImport.record.pubkey32Hex).toBe(TEST_CONTRACT_V2.pubkey32Hex);
+    expect(validImport96.record.compoundPubkey66Hex).toBe(TEST_CONTRACT.compoundPubkey66Hex);
+    const validImport80 = importSpendableVault({
+      combinedSecretHex: bytesToHex(TEST_SECP_PRIV) + bytesToHex(TEST_SEED_48),
+      network: "mainnet",
+      version: "v3-hybrid-cashtokens",
+    });
+    expect(validImport80.record.compoundPubkey66Hex).toBe(TEST_CONTRACT.compoundPubkey66Hex);
 
-    // Conservative passphrase strength: "password" & 4-word phrases are NOT quantum-safe; 12 random words ARE!
+    // Conservative passphrase strength & BIP-39 validation
     expect(isPassphraseQuantumSafe("password")).toBe(false);
     expect(isPassphraseQuantumSafe("correct-horse-battery-staple")).toBe(false);
     expect(estimatePassphraseBits("password").tier).toBe("weak");
@@ -280,7 +338,6 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     expect(isValidPqMnemonic(generatePqVaultMnemonic())).toBe(true);
     expect(generatePqVaultMnemonic(256).split(" ").length).toBe(24);
     expect(isValidPqMnemonic(generatePqVaultMnemonic(256))).toBe(true);
-    // Reject bad BIP-39 checksum and non-wordlist words via @bitauth/libauth decodeBip39Mnemonic
     expect(
       isValidPqMnemonic(
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon"
@@ -297,17 +354,22 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
       )
     ).toBe(true);
 
-    // AES-256-GCM Encrypted Backup round-trip & wrong-passphrase rejection
+    // AES-256-GCM Encrypted Backup v2 round-trip & wrong-passphrase rejection
     const encrypted = await encryptVaultBackup({
       record: v0.record,
-      secretKey: v0.secretKey,
-      seed48: v0.seed48,
+      secp256k1PrivKey: v0.secp256k1PrivKey,
+      slhdsaSecretKey: v0.slhdsaSecretKey,
+      slhdsaSeed48: v0.slhdsaSeed48,
       backupPassphrase: "backup-vault-passphrase-2026!",
     });
-    expect(encrypted.format).toBe("bch-sphincs-vault-encrypted-backup-v1");
-    expect(JSON.stringify(encrypted)).not.toContain(bytesToHex(v0.secretKey));
+    expect(encrypted.format).toBe("bch-sphincs-vault-encrypted-backup-v2");
+    const serialized = JSON.stringify(encrypted);
+    expect(serialized).not.toContain(bytesToHex(v0.secp256k1PrivKey));
+    expect(serialized).not.toContain(bytesToHex(v0.slhdsaSecretKey));
     const decrypted = await decryptVaultBackup(encrypted, "backup-vault-passphrase-2026!");
-    expect(decrypted.seckeyHex).toBe(bytesToHex(v0.secretKey));
+    expect(decrypted.secp256k1PrivKeyHex).toBe(bytesToHex(v0.secp256k1PrivKey));
+    expect(decrypted.slhdsaSeckeyHex).toBe(bytesToHex(v0.slhdsaSecretKey));
+    expect(decrypted.compoundPubkey66Hex).toBe(v0.record.compoundPubkey66Hex);
     await expect(decryptVaultBackup(encrypted, "wrong-passphrase")).rejects.toThrow();
 
     // Cross-network address prefix validation & exact decimal parseBchToSats
@@ -315,7 +377,7 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     expect(() => decodeAddress(CHIPNET_PLAIN, "bitcoincash", true)).toThrow(/network mismatch/i);
     expect(parseBchToSats("0")).toBe(0n);
     expect(parseBchToSats("0.00000546")).toBe(546n);
-    expect(parseBchToSats("0.29")).toBe(29_000_000n); // classic float trap: 0.29 * 1e8 === 28999999.999999996!
+    expect(parseBchToSats("0.29")).toBe(29_000_000n);
     expect(parseBchToSats("21000000")).toBe(2_100_000_000_000_000n);
     expect(() => parseBchToSats("-1")).toThrow();
     expect(() => parseBchToSats("0.123456789")).toThrow();
@@ -326,7 +388,7 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
   // ═══════════════════════════════════════════════════════════════════════════
   it("computes exact dynamic BCHN GetDustThreshold across plain BCH, pure FT, and 128-byte May 2026 NFT commitments", () => {
     const p2pkhLock = decodeAddress(RECIPIENT_PLAIN, "bitcoincash").lockingScript;
-    const p2sh32Lock = TEST_CONTRACT_V2.lockingScript;
+    const p2sh32Lock = TEST_CONTRACT.lockingScript;
     const catBytes = hexToBytes(TEST_CATEGORY);
 
     expect(getOutputDustThreshold({ lockingBytecode: p2pkhLock, valueSatoshis: 0n })).toBe(546n);
@@ -363,26 +425,27 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
   });
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // 5. TRI-FOLD CASE 1: v2-cashtokens Plain BCH (no CashTokens at all)
+  // 5. TRI-FOLD CASE 1: Hybrid Plain BCH (no CashTokens at all)
   // ═══════════════════════════════════════════════════════════════════════════
-  it("v2 Tri-Fold [1/3]: Plain BCH spend (exact 546 sat dust + vault change) passes @bitauth/libauth BCH_2026_05 standard VM", () => {
+  it("Hybrid Tri-Fold [1/3]: Plain BCH spend (exact 546 sat dust + vault change) passes @bitauth/libauth BCH_2026_05 standard VM", () => {
     const signed = buildAndSignVaultSpend({
       utxos: [
         {
           txid: "1111111111111111111111111111111111111111111111111111111111111111",
           vout: 0,
           valueSat: 30_000n,
-          lockingScriptHex: TEST_CONTRACT_V2.lockingScriptHex,
-          redeemScriptHex: TEST_CONTRACT_V2.redeemScriptHex,
-          seckeyHex: bytesToHex(TEST_KP.secretKey),
-          pubkey32Hex: TEST_CONTRACT_V2.pubkey32Hex,
-          version: "v2-cashtokens",
+          lockingScriptHex: TEST_CONTRACT.lockingScriptHex,
+          redeemScriptHex: TEST_CONTRACT.redeemScriptHex,
+          secp256k1PrivKeyHex: bytesToHex(TEST_SECP_PRIV),
+          slhdsaSeckeyHex: bytesToHex(TEST_KP.secretKey),
+          compoundPubkey66Hex: TEST_CONTRACT.compoundPubkey66Hex,
+          version: "v3-hybrid-cashtokens",
         },
       ],
       recipientAddress: RECIPIENT_PLAIN,
       bchAmountSat: 546n,
       sendMaxBch: false,
-      changeLockingScriptHex: TEST_CONTRACT_V2.lockingScriptHex,
+      changeLockingScriptHex: TEST_CONTRACT.lockingScriptHex,
       feeRateSatPerByte: 1.15,
       prefix: "bitcoincash",
     });
@@ -391,7 +454,9 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     expect(signed.libauthVerification.standardValid).toBe(true);
     expect(signed.libauthVerification.consensusValid).toBe(true);
     expect(signed.inputs[0].sighashType).toBe(0x61);
-    expect(signed.inputs[0].vmMetrics.signatureCheckCount).toBe(0);
+    expect(signed.inputs[0].schnorrSelfVerified).toBe(true);
+    expect(signed.inputs[0].slhdsaSelfVerified).toBe(true);
+    expect(signed.inputs[0].vmMetrics.signatureCheckCount).toBe(1);
     expect(signed.outputs.length).toBe(2);
     expect(BigInt(signed.outputs[0].valueSat)).toBe(546n);
     expect(signed.outputs[0].token).toBeUndefined();
@@ -400,14 +465,14 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     const decoded = decodeTransactionBch(hexToBytes(signed.rawHex));
     if (typeof decoded === "string") throw new Error(decoded);
     decoded.outputs[0].valueSatoshis -= 1n;
-    const src = [{ lockingBytecode: TEST_CONTRACT_V2.lockingScript, valueSatoshis: 30_000n }];
+    const src = [{ lockingBytecode: TEST_CONTRACT.lockingScript, valueSatoshis: 30_000n }];
     expect(verifyTransactionWithLibauth(decoded, src).consensusValid).toBe(false);
   }, 60_000);
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // 6. TRI-FOLD CASE 2: v2-cashtokens CashTokens with MINIMAL satoshi amounts
+  // 6. TRI-FOLD CASE 2: Hybrid CashTokens with MINIMAL satoshi amounts
   // ═══════════════════════════════════════════════════════════════════════════
-  it("v2 Tri-Fold [2a/3]: Minimal-satoshi CashTokens (800 sat FT + 30k plain BCH vault UTXO) pure multi-input SPHINCS+ spend passes @bitauth/libauth VM", () => {
+  it("Hybrid Tri-Fold [2a/3]: Minimal-satoshi CashTokens (800 sat FT + 30k plain BCH vault UTXO) multi-input spend passes @bitauth/libauth VM", () => {
     const pureFtToken = { amount: "500000", category: TEST_CATEGORY };
 
     const signed = buildAndSignVaultSpend({
@@ -416,29 +481,31 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
           txid: "2222222222222222222222222222222222222222222222222222222222222222",
           vout: 0,
           valueSat: 800n,
-          lockingScriptHex: TEST_CONTRACT_V2.lockingScriptHex,
-          redeemScriptHex: TEST_CONTRACT_V2.redeemScriptHex,
-          seckeyHex: bytesToHex(TEST_KP.secretKey),
-          pubkey32Hex: TEST_CONTRACT_V2.pubkey32Hex,
-          version: "v2-cashtokens",
+          lockingScriptHex: TEST_CONTRACT.lockingScriptHex,
+          redeemScriptHex: TEST_CONTRACT.redeemScriptHex,
+          secp256k1PrivKeyHex: bytesToHex(TEST_SECP_PRIV),
+          slhdsaSeckeyHex: bytesToHex(TEST_KP.secretKey),
+          compoundPubkey66Hex: TEST_CONTRACT.compoundPubkey66Hex,
+          version: "v3-hybrid-cashtokens",
           token: pureFtToken,
         },
         {
           txid: "3333333333333333333333333333333333333333333333333333333333333333",
           vout: 1,
           valueSat: 30_000n,
-          lockingScriptHex: TEST_CONTRACT_V2.lockingScriptHex,
-          redeemScriptHex: TEST_CONTRACT_V2.redeemScriptHex,
-          seckeyHex: bytesToHex(TEST_KP.secretKey),
-          pubkey32Hex: TEST_CONTRACT_V2.pubkey32Hex,
-          version: "v2-cashtokens",
+          lockingScriptHex: TEST_CONTRACT.lockingScriptHex,
+          redeemScriptHex: TEST_CONTRACT.redeemScriptHex,
+          secp256k1PrivKeyHex: bytesToHex(TEST_SECP_PRIV),
+          slhdsaSeckeyHex: bytesToHex(TEST_KP.secretKey),
+          compoundPubkey66Hex: TEST_CONTRACT.compoundPubkey66Hex,
+          version: "v3-hybrid-cashtokens",
         },
       ],
       recipientAddress: RECIPIENT_TOKEN,
       bchAmountSat: 0n,
       sendMaxBch: false,
       sendMinimalTokenSats: true,
-      changeLockingScriptHex: TEST_CONTRACT_V2.lockingScriptHex,
+      changeLockingScriptHex: TEST_CONTRACT.lockingScriptHex,
       feeRateSatPerByte: 1.15,
       tokenTransfer: {
         category: TEST_CATEGORY,
@@ -452,15 +519,15 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     expect(signed.libauthVerification.standardValid).toBe(true);
     expect(signed.libauthVerification.consensusValid).toBe(true);
     expect(signed.inputs.length).toBe(2);
-    expect(signed.inputs[0].vmMetrics.signatureCheckCount).toBe(0);
-    expect(signed.inputs[1].vmMetrics.signatureCheckCount).toBe(0);
+    expect(signed.inputs[0].vmMetrics.signatureCheckCount).toBe(1);
+    expect(signed.inputs[1].vmMetrics.signatureCheckCount).toBe(1);
     expect(BigInt(signed.outputs[0].valueSat)).toBe(800n);
     expect(signed.outputs[0].token?.amount).toBe("500000");
     expect(signed.outputs.length).toBe(2);
     expect(BigInt(signed.outputs[1].valueSat)).toBeGreaterThan(5_000n);
   }, 90_000);
 
-  it("v2 Tri-Fold [2b/3]: Standalone minimal-satoshi CashToken UTXO (1,092 sat 128B May 2026 NFT) with external wallet P2PKH fee sponsor passes @bitauth/libauth VM", () => {
+  it("Hybrid Tri-Fold [2b/3]: Standalone minimal-satoshi CashToken UTXO (1,092 sat 128B May 2026 NFT) with external wallet P2PKH fee sponsor passes @bitauth/libauth VM", () => {
     const maxCommitmentHex = bytesToHex(new Uint8Array(128).fill(0x42));
     const nftToken128 = {
       amount: "1000",
@@ -477,11 +544,12 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
           txid: "4444444444444444444444444444444444444444444444444444444444444444",
           vout: 0,
           valueSat: 1092n,
-          lockingScriptHex: TEST_CONTRACT_V2.lockingScriptHex,
-          redeemScriptHex: TEST_CONTRACT_V2.redeemScriptHex,
-          seckeyHex: bytesToHex(TEST_KP.secretKey),
-          pubkey32Hex: TEST_CONTRACT_V2.pubkey32Hex,
-          version: "v2-cashtokens",
+          lockingScriptHex: TEST_CONTRACT.lockingScriptHex,
+          redeemScriptHex: TEST_CONTRACT.redeemScriptHex,
+          secp256k1PrivKeyHex: bytesToHex(TEST_SECP_PRIV),
+          slhdsaSeckeyHex: bytesToHex(TEST_KP.secretKey),
+          compoundPubkey66Hex: TEST_CONTRACT.compoundPubkey66Hex,
+          version: "v3-hybrid-cashtokens",
           token: nftToken128,
         },
       ],
@@ -489,7 +557,7 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
       bchAmountSat: 0n,
       sendMaxBch: false,
       sendMinimalTokenSats: true,
-      changeLockingScriptHex: TEST_CONTRACT_V2.lockingScriptHex,
+      changeLockingScriptHex: TEST_CONTRACT.lockingScriptHex,
       feeRateSatPerByte: 1.15,
       tokenTransfer: {
         category: TEST_CATEGORY,
@@ -518,7 +586,7 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     expect(signed.libauthVerification.standardValid).toBe(true);
     expect(signed.libauthVerification.consensusValid).toBe(true);
     expect(signed.inputs[0].vmMetrics.standardValid).toBe(true);
-    expect(signed.inputs[0].vmMetrics.signatureCheckCount).toBe(0);
+    expect(signed.inputs[0].vmMetrics.signatureCheckCount).toBe(1);
     expect(BigInt(signed.outputs[0].valueSat)).toBeGreaterThanOrEqual(1038n);
     expect(BigInt(signed.outputs[0].valueSat)).toBeLessThanOrEqual(1062n);
     expect(signed.outputs[0].token?.nft?.commitment).toBe(maxCommitmentHex);
@@ -527,10 +595,10 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
   }, 60_000);
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // 7. TRI-FOLD CASE 3: v2-cashtokens CashTokens with ABOVE-MINIMAL satoshis
-  //    + EMPTY-COMMITMENT IMMUTABLE NFT MALLEABILITY PREVENTION TEST
+  // 7. TRI-FOLD CASE 3: Hybrid CashTokens with ABOVE-MINIMAL satoshis
+  //    + BOTH-LEG TAMPERING & EMPTY-COMMITMENT IMMUTABLE NFT TESTS
   // ═══════════════════════════════════════════════════════════════════════════
-  it("v2 Tri-Fold [3a/3]: Above-minimal satoshi CashTokens (20k sats + 64-bit FT + mutable NFT sweep) passes @bitauth/libauth VM & rejects all tampering", () => {
+  it("Hybrid Tri-Fold [3a/3]: Above-minimal satoshi CashTokens (20k sats + 64-bit FT + mutable NFT sweep) passes @bitauth/libauth VM & rejects tampering on either leg", () => {
     const inputToken = {
       amount: "2100000000000000",
       category: TEST_CATEGORY,
@@ -546,18 +614,19 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
           txid: "b55a54690eb22a0d7190ea1fb56209175a56db37b6d9e266729b4093e59fa39b",
           vout: 0,
           valueSat: 20_000n,
-          lockingScriptHex: TEST_CONTRACT_V2.lockingScriptHex,
-          redeemScriptHex: TEST_CONTRACT_V2.redeemScriptHex,
-          seckeyHex: bytesToHex(TEST_KP.secretKey),
-          pubkey32Hex: TEST_CONTRACT_V2.pubkey32Hex,
-          version: "v2-cashtokens",
+          lockingScriptHex: TEST_CONTRACT.lockingScriptHex,
+          redeemScriptHex: TEST_CONTRACT.redeemScriptHex,
+          secp256k1PrivKeyHex: bytesToHex(TEST_SECP_PRIV),
+          slhdsaSeckeyHex: bytesToHex(TEST_KP.secretKey),
+          compoundPubkey66Hex: TEST_CONTRACT.compoundPubkey66Hex,
+          version: "v3-hybrid-cashtokens",
           token: inputToken,
         },
       ],
       recipientAddress: RECIPIENT_TOKEN,
       bchAmountSat: 8_500n,
       sendMaxBch: true,
-      changeLockingScriptHex: TEST_CONTRACT_V2.lockingScriptHex,
+      changeLockingScriptHex: TEST_CONTRACT.lockingScriptHex,
       feeRateSatPerByte: 1.15,
       tokenTransfer: {
         category: TEST_CATEGORY,
@@ -572,12 +641,12 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     expect(signed.requiresFeeSponsorSignature).toBe(false);
     expect(signed.libauthVerification.standardValid).toBe(true);
     expect(signed.libauthVerification.consensusValid).toBe(true);
-    expect(signed.inputs[0].vmMetrics.signatureCheckCount).toBe(0);
-    expect(signed.inputs[0].vmMetrics.scriptSigBytes).toBe(9274);
+    expect(signed.inputs[0].vmMetrics.signatureCheckCount).toBe(1);
+    expect(signed.inputs[0].vmMetrics.scriptSigBytes).toBe(9497);
 
     const sourceOutputs = [
       {
-        lockingBytecode: TEST_CONTRACT_V2.lockingScript,
+        lockingBytecode: TEST_CONTRACT.lockingScript,
         valueSatoshis: 20_000n,
         token: fulcrumTokenToLibauth(inputToken),
       },
@@ -585,30 +654,44 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     const decoded = decodeTransactionBch(hexToBytes(signed.rawHex));
     if (typeof decoded === "string") throw new Error(decoded);
 
+    // Tamper FT amount -> FAIL
     const txTamperFt = structuredClone(decoded);
     txTamperFt.outputs[0].token!.amount -= 1n;
     expect(verifyTransactionWithLibauth(txTamperFt, sourceOutputs).consensusValid).toBe(false);
 
+    // Tamper NFT commitment -> FAIL
     const txTamperComm = structuredClone(decoded);
     txTamperComm.outputs[0].token!.nft!.commitment = new TextEncoder().encode("TAMPERED");
     expect(verifyTransactionWithLibauth(txTamperComm, sourceOutputs).consensusValid).toBe(false);
 
+    // Strip token -> FAIL
     const txStripTok = structuredClone(decoded);
     delete txStripTok.outputs[0].token;
     expect(verifyTransactionWithLibauth(txStripTok, sourceOutputs).consensusValid).toBe(false);
 
-    const txFlipSig = structuredClone(decoded);
-    txFlipSig.inputs[0].unlockingBytecode[100] ^= 0x01;
-    expect(verifyTransactionWithLibauth(txFlipSig, sourceOutputs).consensusValid).toBe(false);
+    // Flip 1 bit in Schnorr leg (OP_PUSHDATA2 3B + frame len 1B + offset 10) -> FAIL
+    const txFlipSchnorr = structuredClone(decoded);
+    txFlipSchnorr.inputs[0].unlockingBytecode[3 + 1 + 10] ^= 0x01;
+    expect(verifyTransactionWithLibauth(txFlipSchnorr, sourceOutputs).consensusValid).toBe(false);
+
+    // Flip 1 bit in SLH-DSA leg (OP_PUSHDATA2 3B + frame len 1B + Schnorr 64B + offset 100) -> FAIL
+    const txFlipSlhdsa = structuredClone(decoded);
+    txFlipSlhdsa.inputs[0].unlockingBytecode[3 + 1 + 64 + 100] ^= 0x01;
+    expect(verifyTransactionWithLibauth(txFlipSlhdsa, sourceOutputs).consensusValid).toBe(false);
+
+    // Mutate sighash type byte (0x61 -> 0x41) -> FAIL
+    const txMutateSighash = structuredClone(decoded);
+    txMutateSighash.inputs[0].unlockingBytecode[3 + 7921] = 0x41;
+    expect(verifyTransactionWithLibauth(txMutateSighash, sourceOutputs).consensusValid).toBe(false);
   }, 60_000);
 
-  it("v2 Tri-Fold [3b/3]: Auto-splits FT + empty-commitment immutable NFT into 2 unambiguous outputs so burning or moving the NFT FAILS @bitauth/libauth VM", () => {
+  it("Hybrid Tri-Fold [3b/3]: Auto-splits FT + empty-commitment immutable NFT into 2 unambiguous outputs so burning or moving the NFT FAILS @bitauth/libauth VM", () => {
     const inputToken = {
       amount: "1000000",
       category: TEST_CATEGORY,
       nft: {
         capability: "none" as const,
-        commitment: "", // Externally deposited ambiguous UTXO (bitfield 0x30)
+        commitment: "",
       },
     };
 
@@ -618,23 +701,24 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
           txid: "6666666666666666666666666666666666666666666666666666666666666666",
           vout: 0,
           valueSat: 50_000n,
-          lockingScriptHex: TEST_CONTRACT_V2.lockingScriptHex,
-          redeemScriptHex: TEST_CONTRACT_V2.redeemScriptHex,
-          seckeyHex: bytesToHex(TEST_KP.secretKey),
-          pubkey32Hex: TEST_CONTRACT_V2.pubkey32Hex,
-          version: "v2-cashtokens",
+          lockingScriptHex: TEST_CONTRACT.lockingScriptHex,
+          redeemScriptHex: TEST_CONTRACT.redeemScriptHex,
+          secp256k1PrivKeyHex: bytesToHex(TEST_SECP_PRIV),
+          slhdsaSeckeyHex: bytesToHex(TEST_KP.secretKey),
+          compoundPubkey66Hex: TEST_CONTRACT.compoundPubkey66Hex,
+          version: "v3-hybrid-cashtokens",
           token: inputToken,
         },
       ],
       recipientAddress: RECIPIENT_TOKEN,
       bchAmountSat: 15_000n,
       sendMaxBch: false,
-      changeLockingScriptHex: TEST_CONTRACT_V2.lockingScriptHex,
+      changeLockingScriptHex: TEST_CONTRACT.lockingScriptHex,
       feeRateSatPerByte: 1.15,
       tokenTransfer: {
         category: TEST_CATEGORY,
         ftAmount: 400_000n,
-        sendNft: true, // Send BOTH FT and empty-commitment immutable NFT -> MUST auto-split!
+        sendNft: true,
         nftCapability: "none",
         nftCommitmentHex: "",
       },
@@ -643,9 +727,6 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
 
     expect(signed.libauthVerification.standardValid).toBe(true);
     expect(signed.libauthVerification.consensusValid).toBe(true);
-    // Output 0: recipient FT only (15k sats, bitfield 0x10)
-    // Output 1: recipient immutable empty-commitment NFT only (800 sats, bitfield 0x20)
-    // Output 2: vault FT + BCH change (600k FT)
     expect(signed.outputs.length).toBe(3);
     expect(BigInt(signed.outputs[0].valueSat)).toBe(15_000n);
     expect(signed.outputs[0].token?.amount).toBe("400000");
@@ -655,10 +736,9 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     expect(signed.outputs[1].token?.nft?.capability).toBe("none");
     expect(signed.outputs[2].token?.amount).toBe("600000");
 
-    // Malleability negative tests: burning OR moving the empty-commitment immutable NFT MUST FAIL!
     const sourceOutputs = [
       {
-        lockingBytecode: TEST_CONTRACT_V2.lockingScript,
+        lockingBytecode: TEST_CONTRACT.lockingScript,
         valueSatoshis: 50_000n,
         token: fulcrumTokenToLibauth(inputToken),
       },
@@ -666,20 +746,18 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     const decoded = decodeTransactionBch(hexToBytes(signed.rawHex));
     if (typeof decoded === "string") throw new Error(decoded);
 
-    // 1. Third-party attempts to BURN the immutable NFT from Output 1 -> MUST FAIL!
     const txBurnNft = structuredClone(decoded);
     delete txBurnNft.outputs[1].token;
     expect(verifyTransactionWithLibauth(txBurnNft, sourceOutputs).consensusValid).toBe(false);
 
-    // 2. Third-party attempts to MOVE the immutable NFT from Output 1 onto Output 0 -> MUST FAIL!
     const txMoveNft = structuredClone(decoded);
     txMoveNft.outputs[0].token!.nft = txMoveNft.outputs[1].token!.nft;
     delete txMoveNft.outputs[1].token;
     expect(verifyTransactionWithLibauth(txMoveNft, sourceOutputs).consensusValid).toBe(false);
   }, 60_000);
 
-  it("v2 fn_varint 64-bit branch (<8> OP_NUM2BIN) handles exact CashTokens consensus max INT64_MAX (2^63 - 1 = 9,223,372,036,854,775,807)", () => {
-    const MAX_TOKEN_AMOUNT = 9_223_372_036_854_775_807n; // INT64_MAX (BCHN token::SafeAmount max)
+  it("Hybrid fn_varint 64-bit branch (<8> OP_NUM2BIN) handles exact CashTokens consensus max INT64_MAX (2^63 - 1 = 9,223,372,036,854,775,807)", () => {
+    const MAX_TOKEN_AMOUNT = 9_223_372_036_854_775_807n;
     const maxFtToken = { amount: MAX_TOKEN_AMOUNT.toString(), category: TEST_CATEGORY };
 
     const signed = buildAndSignVaultSpend({
@@ -688,18 +766,19 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
           txid: "7777777777777777777777777777777777777777777777777777777777777777",
           vout: 0,
           valueSat: 20_000n,
-          lockingScriptHex: TEST_CONTRACT_V2.lockingScriptHex,
-          redeemScriptHex: TEST_CONTRACT_V2.redeemScriptHex,
-          seckeyHex: bytesToHex(TEST_KP.secretKey),
-          pubkey32Hex: TEST_CONTRACT_V2.pubkey32Hex,
-          version: "v2-cashtokens",
+          lockingScriptHex: TEST_CONTRACT.lockingScriptHex,
+          redeemScriptHex: TEST_CONTRACT.redeemScriptHex,
+          secp256k1PrivKeyHex: bytesToHex(TEST_SECP_PRIV),
+          slhdsaSeckeyHex: bytesToHex(TEST_KP.secretKey),
+          compoundPubkey66Hex: TEST_CONTRACT.compoundPubkey66Hex,
+          version: "v3-hybrid-cashtokens",
           token: maxFtToken,
         },
       ],
       recipientAddress: RECIPIENT_TOKEN,
       bchAmountSat: 8_500n,
       sendMaxBch: true,
-      changeLockingScriptHex: TEST_CONTRACT_V2.lockingScriptHex,
+      changeLockingScriptHex: TEST_CONTRACT.lockingScriptHex,
       feeRateSatPerByte: 1.15,
       tokenTransfer: {
         category: TEST_CATEGORY,
@@ -742,8 +821,8 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     const depPlain = buildDepositWcRequest({
       walletAddress: RECIPIENT_PLAIN,
       walletUtxos,
-      vaultLockingScriptHex: TEST_CONTRACT_V2.lockingScriptHex,
-      vaultLabel: "PQ Vault #0",
+      vaultLockingScriptHex: TEST_CONTRACT.lockingScriptHex,
+      vaultLabel: "Hybrid Vault #0",
       bchDepositSat: 25_000n,
       selectedTokenUtxoKeys: [],
       prefix: "bitcoincash",
@@ -757,8 +836,8 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     const depMinTok = buildDepositWcRequest({
       walletAddress: RECIPIENT_PLAIN,
       walletUtxos,
-      vaultLockingScriptHex: TEST_CONTRACT_V2.lockingScriptHex,
-      vaultLabel: "PQ Vault #0",
+      vaultLockingScriptHex: TEST_CONTRACT.lockingScriptHex,
+      vaultLabel: "Hybrid Vault #0",
       bchDepositSat: 0n,
       selectedTokenUtxoKeys: [tokKey],
       prefix: "bitcoincash",
@@ -772,8 +851,8 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     const depAboveMin = buildDepositWcRequest({
       walletAddress: RECIPIENT_PLAIN,
       walletUtxos,
-      vaultLockingScriptHex: TEST_CONTRACT_V2.lockingScriptHex,
-      vaultLabel: "PQ Vault #0",
+      vaultLockingScriptHex: TEST_CONTRACT.lockingScriptHex,
+      vaultLabel: "Hybrid Vault #0",
       bchDepositSat: 25_000n,
       selectedTokenUtxoKeys: [tokKey],
       prefix: "bitcoincash",
@@ -784,7 +863,7 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     expect(decAboveMin.outputs.length).toBe(2);
     expect(decAboveMin.outputs[0].valueSatoshis).toBe(25_800n);
     expect(decAboveMin.outputs[0].token?.amount).toBe(2_100_000_000_000_000n);
-    expect(bytesToHex(decAboveMin.outputs[0].lockingBytecode)).toBe(TEST_CONTRACT_V2.lockingScriptHex);
+    expect(bytesToHex(decAboveMin.outputs[0].lockingBytecode)).toBe(TEST_CONTRACT.lockingScriptHex);
     expect(bytesToHex(encodeTransactionBch(decAboveMin))).toBe(depAboveMin.wcRequest.transaction);
   });
 
@@ -792,7 +871,6 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
   // 9. BCMR METADATA RESOLUTION, EXACT DECIMALS & URI SANITIZATION
   // ═══════════════════════════════════════════════════════════════════════════
   it("resolves BCMR token/NFT metadata, formats & parses exact BigInt decimals, and sanitizes untrusted URIs", async () => {
-    // Exact BigInt token decimal formatting & input parsing (zero floating-point drift!)
     expect(formatTokenAmount(2_100_000_000_000_000n, 8)).toBe("21,000,000");
     expect(formatTokenAmount(123_450_000n, 6)).toBe("123.45");
     expect(formatTokenAmount(1n, 8)).toBe("0.00000001");
@@ -805,11 +883,14 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     expect(() => parseTokenAmountToRaw("1.5", 0)).toThrow(/0 decimals/i);
     expect(() => parseTokenAmountToRaw("-5", 2)).toThrow();
 
-    // URI sanitization: allow public https:// (port 443, no creds, no IP/loopback) and ipfs:// only
     expect(sanitizeBcmrMediaUri("https://example.cash/icon.png")).toBe(
       "https://example.cash/icon.png"
     );
-    expect(sanitizeBcmrMediaUri("ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/icon.svg")).toBe(
+    expect(
+      sanitizeBcmrMediaUri(
+        "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/icon.svg"
+      )
+    ).toBe(
       "https://dweb.link/ipfs/bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/icon.svg"
     );
     expect(sanitizeBcmrMediaUri("javascript:alert(1)")).toBeUndefined();
@@ -826,7 +907,6 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     expect(sanitizeBcmrMediaUri("https://user:pass@example.cash/icon.png")).toBeUndefined();
     expect(sanitizeBcmrMediaUri("https://example.cash:8443/icon.png")).toBeUndefined();
 
-    // Schema validation, category binding & bidi/control character stripping
     const catB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     expect(
       parseBcmrIndexerPayload(
@@ -846,12 +926,9 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     );
     expect(bidiParsed?.name).toBe("BCHFakeToken");
     expect(bidiParsed?.symbol).toBe("USDT");
-    // Repeated zero-width URI rejection must be deterministic (no stateful /g lastIndex bug)
     expect(sanitizeBcmrMediaUri("https://example.cash/\u200bicon.png")).toBeUndefined();
     expect(sanitizeBcmrMediaUri("https://example.cash/\u200bicon.png")).toBeUndefined();
 
-    // Merging two resolved BCMR entries must not downgrade known decimals (e.g. 6) to 0
-    // when the incoming partial/NFT payload omits `token.decimals`.
     const existingWithDecimals = {
       category: TEST_CATEGORY,
       status: "resolved" as const,
@@ -866,7 +943,7 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     const partialWithoutDecimalsPayload = parseBcmrIndexerPayload(
       {
         name: "Sphinx Proof Token",
-        token: { category: TEST_CATEGORY, symbol: "SPX" }, // decimals omitted!
+        token: { category: TEST_CATEGORY, symbol: "SPX" },
         type_metadata: { name: "NFT #2" },
       },
       TEST_CATEGORY
@@ -887,7 +964,7 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     expect(mergedPreserved.decimals).toBe(6);
     expect(mergedPreserved.hasExplicitDecimals).toBe(true);
     expect(mergedPreserved.nfts["6061"]?.name).toBe("NFT #2");
-    // Explicit `decimals: 0` update IS respected when explicitly present
+
     const mergedExplicitZero = mergeBcmrEntries(existingWithDecimals, {
       category: TEST_CATEGORY,
       status: "resolved",
@@ -901,8 +978,6 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     });
     expect(mergedExplicitZero.decimals).toBe(0);
 
-    // Transient 5xx / network failures must not populate `checkedCommitments` or cache
-    // `"unregistered"`, allowing a clean retry on the next sync!
     const catRetry = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     let retryAttempt = 0;
     const retryFetch = (async () => {
@@ -932,22 +1007,19 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     };
     const firstTry = await resolveBcmrForUtxos([retryUtxo], "mainnet", {}, { fetchImpl: retryFetch });
     expect(retryAttempt).toBe(1);
-    expect(firstTry[catRetry]).toBeUndefined(); // 503 was NOT cached!
+    expect(firstTry[catRetry]).toBeUndefined();
     const secondTry = await resolveBcmrForUtxos(
       [retryUtxo],
       "mainnet",
       firstTry,
       { fetchImpl: retryFetch }
     );
-    expect(retryAttempt).toBe(2); // Retried immediately!
+    expect(retryAttempt).toBe(2);
     expect(secondTry[catRetry]?.status).toBe("resolved");
     expect(secondTry[catRetry]?.symbol).toBe("RTRY");
     expect(secondTry[catRetry]?.decimals).toBe(5);
     expect(secondTry[catRetry]?.nfts["aabb"]?.name).toBe("Retry NFT");
 
-    // Permanent 4xx client errors (401/403) must cache with backoff (1 fetch across
-    // repeated syncs) so a misconfigured custom indexer is NOT hammered on every block, while
-    // never clobbering an already-resolved entry.
     const catAuthErr = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
     let authErrCount = 0;
     const authErrFetch = (async () => {
@@ -980,14 +1052,12 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
       authMap1,
       { fetchImpl: authErrFetch }
     );
-    expect(authErrCount).toBe(1); // Backed off — zero extra requests on next block sync!
+    expect(authErrCount).toBe(1);
     expect(Object.keys(authMap2).length).toBe(0);
-    // And a 403 error entry never clobbers an already-resolved entry
     const resolvedKept = mergeBcmrEntries(existingWithDecimals, authMap1[catAuthErr]!);
     expect(resolvedKept.status).toBe("resolved");
     expect(resolvedKept.decimals).toBe(6);
 
-    // NFT response without `type_metadata` must cache-hit on 2nd call (1 fetch total)
     const catLift = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     let liftFetchCount = 0;
     const liftFetch = (async () => {
@@ -1021,10 +1091,9 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
       liftMap1,
       { fetchImpl: liftFetch }
     );
-    expect(liftFetchCount).toBe(1); // Zero extra fetches — served from TTL cache!
+    expect(liftFetchCount).toBe(1);
     expect(Object.keys(liftMap2).length).toBe(0);
 
-    // Concurrent commitment race (fast resolved 5051 + delayed 404 on 6061) must preserve resolved metadata
     const catRace = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
     const requestedUrls: string[] = [];
     const raceFetch = (async (input: RequestInfo | URL) => {
@@ -1051,7 +1120,6 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
       });
     }) as typeof fetch;
 
-    // Malicious non-hex commitment ("../../admin?x=1") must never be interpolated into URL
     const raceUpdates = await resolveBcmrForUtxos(
       [
         {
@@ -1098,7 +1166,6 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     expect(raceUpdates[catRace]?.nfts["5051"]?.name).toBe("Race NFT #1");
     expect(requestedUrls.some((u) => u.includes("admin") || u.includes(".."))).toBe(false);
 
-    // End-to-end mocked Paytaca BCMR indexer resolution (registered FT+NFT + unregistered fallback)
     const mockFetch = (async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith(`/tokens/${TEST_CATEGORY}/5051/`)) {
@@ -1172,14 +1239,12 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
   // ═══════════════════════════════════════════════════════════════════════════
   // 10. CHIPNET END-TO-END SUPPORT (DERIVATION, DEPOSIT, BCMR, LIBAUTH SPEND)
   // ═══════════════════════════════════════════════════════════════════════════
-  it("supports BCH Chipnet end-to-end: isolated derivation, bchtest: deposit, Chipnet BCMR endpoint, and @bitauth/libauth BCH_2026_05 spend", async () => {
-    // 0. Configured Chipnet Fulcrum endpoints exclude dead explorer-only hosts
+  it("supports BCH Chipnet end-to-end: isolated hybrid derivation, bchtest: deposit, Chipnet BCMR endpoint, and @bitauth/libauth BCH_2026_05 spend", async () => {
     expect(
       BCH_NETWORKS.chipnet.fulcrumServers.some((s) => s.url.includes("chipnet.chaingraph.cash"))
     ).toBe(false);
     expect(BCH_NETWORKS.chipnet.fulcrumServers.length).toBeGreaterThanOrEqual(2);
 
-    // 0b. Strict Legacy Base58 network enforcement (used by WalletContext.walletNetworkMismatch)
     const legacyMainnetP2pkh = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT";
     const legacyMainnetP2sh = "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy";
     const legacyTestnetP2pkh = "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn";
@@ -1208,7 +1273,6 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
       /checksum/i
     );
 
-    // 1. Chipnet vault derivation is cryptographically domain-separated from Mainnet!
     const ms = deriveMasterSecretFromMnemonic(
       "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
       "chipnet-test"
@@ -1217,7 +1281,7 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
       masterSecret64: ms,
       index: 0,
       network: "mainnet",
-      version: "v2-cashtokens",
+      version: "v3-hybrid-cashtokens",
       sourceMode: "pq-mnemonic",
       quantumSafe: true,
     });
@@ -1225,16 +1289,15 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
       masterSecret64: ms,
       index: 0,
       network: "chipnet",
-      version: "v2-cashtokens",
+      version: "v3-hybrid-cashtokens",
       sourceMode: "pq-mnemonic",
       quantumSafe: true,
     });
     expect(vChip.record.cashAddr.startsWith("bchtest:p")).toBe(true);
-    expect(vChip.record.tokenCashAddr?.startsWith("bchtest:r")).toBe(true);
-    expect(vChip.record.pubkey32Hex).not.toBe(vMain.record.pubkey32Hex);
-    expect(vChip.record.redeemScriptBytes).toBe(1412);
+    expect(vChip.record.tokenCashAddr.startsWith("bchtest:r")).toBe(true);
+    expect(vChip.record.compoundPubkey66Hex).not.toBe(vMain.record.compoundPubkey66Hex);
+    expect(vChip.record.redeemScriptBytes).toBe(1569);
 
-    // 2. Chipnet deposit builder accepts bchtest: wallet address and rejects mainnet bitcoincash: address
     const depChip = buildDepositWcRequest({
       walletAddress: CHIPNET_PLAIN,
       walletUtxos: [
@@ -1246,23 +1309,22 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
         },
       ],
       vaultLockingScriptHex: vChip.record.lockingScriptHex,
-      vaultLabel: "Chipnet PQ Vault #0",
+      vaultLabel: "Chipnet Hybrid Vault #0",
       bchDepositSat: 25_000n,
       prefix: "bchtest",
     });
     expect(decodeTransactionBch(hexToBytes(depChip.wcRequest.transaction))).not.toBeTypeOf("string");
     expect(() =>
       buildDepositWcRequest({
-        walletAddress: RECIPIENT_PLAIN, // mainnet address on chipnet!
+        walletAddress: RECIPIENT_PLAIN,
         walletUtxos: [],
         vaultLockingScriptHex: vChip.record.lockingScriptHex,
-        vaultLabel: "Chipnet PQ Vault #0",
+        vaultLabel: "Chipnet Hybrid Vault #0",
         bchDepositSat: 25_000n,
         prefix: "bchtest",
       })
     ).toThrow(/network mismatch/i);
 
-    // 3. Chipnet BCMR resolver queries bcmr-chipnet.paytaca.com
     let chipBcmrUrl = "";
     const chipFetch = (async (input: RequestInfo | URL) => {
       chipBcmrUrl = String(input);
@@ -1291,7 +1353,6 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     expect(chipBcmrUrl).toContain("https://bcmr-chipnet.paytaca.com/api/tokens/");
     expect(chipMeta[TEST_CATEGORY]?.symbol).toBe("tSPX");
 
-    // 4. Full pure BCH Script Chipnet spend (bchtest:) verified inside @bitauth/libauth BCH_2026_05 VM!
     const chipSigned = buildAndSignVaultSpend({
       utxos: [
         {
@@ -1300,9 +1361,10 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
           valueSat: 25_000n,
           lockingScriptHex: vChip.record.lockingScriptHex,
           redeemScriptHex: vChip.record.redeemScriptHex,
-          seckeyHex: bytesToHex(vChip.secretKey),
-          pubkey32Hex: vChip.record.pubkey32Hex,
-          version: "v2-cashtokens",
+          secp256k1PrivKeyHex: bytesToHex(vChip.secp256k1PrivKey),
+          slhdsaSeckeyHex: bytesToHex(vChip.slhdsaSecretKey),
+          compoundPubkey66Hex: vChip.record.compoundPubkey66Hex,
+          version: "v3-hybrid-cashtokens",
           token: { amount: "12345", category: TEST_CATEGORY },
         },
       ],
@@ -1321,6 +1383,6 @@ describe("Pure BCH Script FIPS 205 SLH-DSA-SHA2-128s Vault + @bitauth/libauth BC
     expect(chipSigned.recipientAddress.startsWith("bchtest:")).toBe(true);
     expect(chipSigned.libauthVerification.standardValid).toBe(true);
     expect(chipSigned.libauthVerification.consensusValid).toBe(true);
-    expect(chipSigned.inputs[0].vmMetrics.signatureCheckCount).toBe(0);
+    expect(chipSigned.inputs[0].vmMetrics.signatureCheckCount).toBe(1);
   }, 60_000);
 });

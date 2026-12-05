@@ -52,14 +52,18 @@ export function ScriptInspectorTab({
   }, [network]);
 
   const compiled = useMemo(
-    () => compileVaultContract(hexToBytes(vault.pubkey32Hex), BCH_NETWORKS[network].cashAddrPrefix),
-    [vault.pubkey32Hex, network]
+    () =>
+      compileVaultContract(
+        hexToBytes(vault.compoundPubkey66Hex),
+        BCH_NETWORKS[network].cashAddrPrefix
+      ),
+    [vault.compoundPubkey66Hex, network]
   );
 
   const handleOpenBitauthIde = async () => {
     try {
       const tpl = buildVaultBitauthTemplate({
-        pubkey32Hex: vault.pubkey32Hex,
+        compoundPubkey66Hex: vault.compoundPubkey66Hex,
         label: vault.label,
       });
       const url = await encodeBitauthIdeImportUrl(tpl);
@@ -226,7 +230,8 @@ export function ScriptInspectorTab({
               RedeemScript ({compiled.redeemScript.length.toLocaleString()} B)
             </h3>
             <p className="mt-0.5 font-mono text-xs text-[#9EB0CE]">
-              PK: {vault.pubkey32Hex.slice(0, 20)}… · sighash 0x61
+              secp256k1: {vault.secp256k1Pubkey33Hex.slice(0, 14)}… · SLH-DSA:{" "}
+              {vault.slhdsaPubkey32Hex.slice(0, 14)}… · sighash 0x61
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">

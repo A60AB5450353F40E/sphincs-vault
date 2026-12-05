@@ -23,18 +23,31 @@ import {
   generateSigningSerializationBch,
   stringify,
 } from "@bitauth/libauth";
-import { bytesToHex, concatBytes, hexToBytes, randomBytes, reverseBytes, utf8ToBytes } from "../crypto/bytes";
+import {
+  bytesToHex,
+  concatBytes,
+  hexToBytes,
+  randomBytes,
+  reverseBytes,
+  utf8ToBytes,
+} from "../crypto/bytes";
+import {
+  bchSchnorrSign,
+  bchSchnorrVerify,
+  encodeHybridSchnorrCompoundSig,
+} from "../crypto/schnorr";
+import {
+  HYBRID_COMPOUND_SIG_SIZE,
+  SCHNORR_SIG_SIZE,
+  parseHybridCompoundPubkey,
+} from "../crypto/secp256k1-check";
 import {
   SLHDSA_N,
   type SlhDsaProgressCallback,
   slhdsaSign,
   slhdsaVerify,
 } from "../crypto/slhdsa128s";
-import {
-  type CashAddrPrefix,
-  decodeAddress,
-  hash256,
-} from "../bch/cashaddr";
+import { type CashAddrPrefix, decodeAddress, hash256 } from "../bch/cashaddr";
 import type { FulcrumTokenData, FulcrumUtxo } from "../network/fulcrum";
 import {
   type VaultScriptVersion,
@@ -82,8 +95,9 @@ export interface VaultSpendUtxo {
   valueSat: bigint;
   lockingScriptHex: string;
   redeemScriptHex: string;
-  seckeyHex: string;
-  pubkey32Hex: string;
+  secp256k1PrivKeyHex: string;
+  slhdsaSeckeyHex: string;
+  compoundPubkey66Hex: string;
   version: VaultScriptVersion;
   token?: FulcrumTokenData;
 }
@@ -131,6 +145,7 @@ export interface SignedVaultInputDetail {
   addrndHex: string;
   attempts: number;
   signMs: number;
+  schnorrSelfVerified: boolean;
   slhdsaSelfVerified: boolean;
   vmMetrics: LibauthInputVmMetrics;
 }
@@ -223,7 +238,7 @@ export function estimateVaultSpendSize(
   let size = 10;
   for (const u of utxos) {
     const redeemLen = u.redeemScriptHex.length / 2;
-    const ssigLen = 3 + 7856 + 3 + redeemLen;
+    const ssigLen = 3 + HYBRID_COMPOUND_SIG_SIZE + 3 + redeemLen;
     size += 32 + 4 + 3 + ssigLen + 4;
   }
   size += externalP2pkhInputs * 148;
@@ -592,7 +607,9 @@ export function buildAndSignVaultSpend(
   );
 
   let built = buildOutputs(feeSat);
-  const dummySig = new Uint8Array(7856);
+  const dummySig = new Uint8Array(HYBRID_COMPOUND_SIG_SIZE);
+  dummySig[0] = SCHNORR_SIG_SIZE;
+  dummySig[HYBRID_COMPOUND_SIG_SIZE - 1] = 0x61;
   const dummyP2pkhScriptSig = new Uint8Array(107);
   const dummyInputs: Input[] = [
     ...req.utxos.map((u) => ({
@@ -695,11 +712,28 @@ export function buildAndSignVaultSpend(
   for (let i = 0; i < req.utxos.length; i++) {
     const u = req.utxos[i];
     const redeemScript = hexToBytes(u.redeemScriptHex);
-    const seckey = hexToBytes(u.seckeyHex);
-    const pubkey32 = hexToBytes(u.pubkey32Hex);
+    const secp256k1PrivKey = hexToBytes(u.secp256k1PrivKeyHex);
+    const slhdsaSeckey = hexToBytes(u.slhdsaSeckeyHex);
+    const { secp256k1Pubkey33, slhdsaPubkey32 } = parseHybridCompoundPubkey(
+      hexToBytes(u.compoundPubkey66Hex)
+    );
     const sighashType = 0x61;
 
-    const preimage = generateSigningSerializationBch(
+    // OP_CHECKSIGVERIFY uses consensus sourceOutputs; SLH-DSA introspection uses sighashSourceOutputs
+    const realPreimage = generateSigningSerializationBch(
+      {
+        inputIndex: i,
+        sourceOutputs,
+        transaction: tx,
+      },
+      {
+        coveredBytecode: redeemScript,
+        signingSerializationType: Uint8Array.of(sighashType),
+      }
+    );
+    const realSighash = hash256(realPreimage);
+
+    const slhdsaPreimage = generateSigningSerializationBch(
       {
         inputIndex: i,
         sourceOutputs: sighashSourceOutputs,
@@ -710,9 +744,17 @@ export function buildAndSignVaultSpend(
         signingSerializationType: Uint8Array.of(sighashType),
       }
     );
-    const sighash = hash256(preimage);
+    const slhdsaSighash = hash256(slhdsaPreimage);
 
-    let chosenSig: Uint8Array | null = null;
+    // 1. Deterministic BCH Schnorr leg (64 bytes, signed once per input)
+    const schnorrSig64 = bchSchnorrSign(secp256k1PrivKey, realSighash);
+    const schnorrSelfVerified = bchSchnorrVerify(secp256k1Pubkey33, schnorrSig64, realSighash);
+    if (!schnorrSelfVerified) {
+      throw new Error(`Internal BCH Schnorr verification failed on input #${i}`);
+    }
+
+    // 2. FIPS 205 SLH-DSA-SHA2-128s leg + @bitauth/libauth BCH_2026_05 VM verification
+    let chosenSlhdsaSig: Uint8Array | null = null;
     let chosenAddrnd: Uint8Array | null = null;
     let chosenMetrics: LibauthInputVmMetrics | null = null;
     let attempts = 0;
@@ -724,11 +766,11 @@ export function buildAndSignVaultSpend(
       const baseFrac = i / req.utxos.length;
       const spanFrac = 1 / req.utxos.length;
       onProgress?.(
-        `Signing vault input ${i + 1}/${req.utxos.length} with SLH-DSA-128s${attempt > 1 ? ` (VM limit retry #${attempt})` : ""}`,
+        `Signing hybrid vault input ${i + 1}/${req.utxos.length} (Schnorr + SLH-DSA-128s)${attempt > 1 ? ` (VM limit retry #${attempt})` : ""}`,
         baseFrac + spanFrac * 0.1
       );
 
-      const sig = slhdsaSign(seckey, sighash, {
+      const slhdsaSig = slhdsaSign(slhdsaSeckey, slhdsaSighash, {
         addrnd,
         onProgress: (stage, frac) => {
           onProgress?.(
@@ -738,7 +780,8 @@ export function buildAndSignVaultSpend(
         },
       });
 
-      tx.inputs[i].unlockingBytecode = buildVaultScriptSig(sig, redeemScript);
+      const compoundSig = encodeHybridSchnorrCompoundSig(schnorrSig64, slhdsaSig, sighashType);
+      tx.inputs[i].unlockingBytecode = buildVaultScriptSig(compoundSig, redeemScript);
 
       onProgress?.(
         `Verifying input ${i + 1}/${req.utxos.length} in @bitauth/libauth BCH_2026_05 VM`,
@@ -747,7 +790,7 @@ export function buildAndSignVaultSpend(
       const vmMetrics = evaluateInputWithLibauth(tx, sourceOutputs, i);
 
       if (vmMetrics.standardValid) {
-        chosenSig = sig;
+        chosenSlhdsaSig = slhdsaSig;
         chosenAddrnd = addrnd;
         chosenMetrics = vmMetrics;
         break;
@@ -760,14 +803,14 @@ export function buildAndSignVaultSpend(
       }
     }
 
-    if (!chosenSig || !chosenAddrnd || !chosenMetrics) {
+    if (!chosenSlhdsaSig || !chosenAddrnd || !chosenMetrics) {
       throw new Error(
-        `Could not find a standard-limit SLH-DSA signature after ${MAX_ADDRND_ATTEMPTS} attempts`
+        `Could not find a standard-limit hybrid signature after ${MAX_ADDRND_ATTEMPTS} attempts`
       );
     }
 
     const signMs = Math.round(performance.now() - tSignStart);
-    const slhdsaSelfVerified = slhdsaVerify(pubkey32, chosenSig, sighash);
+    const slhdsaSelfVerified = slhdsaVerify(slhdsaPubkey32, chosenSlhdsaSig, slhdsaSighash);
     if (!slhdsaSelfVerified) {
       throw new Error(`Internal SLH-DSA verification failed on input #${i}`);
     }
@@ -777,11 +820,12 @@ export function buildAndSignVaultSpend(
       txid: u.txid,
       vout: u.vout,
       valueSat: u.valueSat.toString(),
-      sighashHex: bytesToHex(sighash),
+      sighashHex: bytesToHex(realSighash),
       sighashType,
       addrndHex: bytesToHex(chosenAddrnd),
       attempts,
       signMs,
+      schnorrSelfVerified,
       slhdsaSelfVerified,
       vmMetrics: chosenMetrics,
     });
