@@ -2,6 +2,7 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
+  turbopack: {},
   experimental: {
     optimizePackageImports: ["@bitauth/libauth", "lucide-react"],
   },

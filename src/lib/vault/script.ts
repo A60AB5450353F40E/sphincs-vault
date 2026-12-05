@@ -1,14 +1,14 @@
 /**
  * Pure Bitcoin Cash Script (May 2026 Upgrade 12 VM) compiler for:
  *   - CHIP-2026-06 Hybrid secp256k1 (Schnorr) + FIPS 205 SLH-DSA-SHA2-128s
- *     CashTokens + BIP-143 SIGHASH_ALL|SIGHASH_UTXOS|SIGHASH_FORKID (0x61)
- *     P2SH32 redeemScript (1,570 B; 9,498 B scriptSig with 64B Schnorr)
+ *     P2SH32 redeemScript using CS+CDS (OP_CHECKSIGVERIFY + OP_CHECKDATASIGVERIFY)
  *   - Standalone SLH-DSA-SHA2-128s CHECKDATASIG verifier
  */
 
 import { bytesToHex, concatBytes } from "../crypto/bytes";
 import {
   HYBRID_COMPOUND_SIG_SIZE,
+  HYBRID_PUBKEY_SIZE,
   SCHNORR_SIG_SIZE,
   parseHybridCompoundPubkey,
 } from "../crypto/secp256k1-check";
@@ -103,28 +103,8 @@ export const OP_WITHIN = 0xa5;
 export const OP_SHA256 = 0xa8;
 export const OP_HASH256 = 0xaa;
 export const OP_CHECKSIGVERIFY = 0xad;
+export const OP_CHECKDATASIGVERIFY = 0xbb;
 export const OP_REVERSEBYTES = 0xbc;
-
-// Native Introspection
-export const OP_INPUTINDEX = 0xc0;
-export const OP_ACTIVEBYTECODE = 0xc1;
-export const OP_TXVERSION = 0xc2;
-export const OP_TXINPUTCOUNT = 0xc3;
-export const OP_TXOUTPUTCOUNT = 0xc4;
-export const OP_TXLOCKTIME = 0xc5;
-export const OP_UTXOVALUE = 0xc6;
-export const OP_UTXOBYTECODE = 0xc7;
-export const OP_OUTPOINTTXHASH = 0xc8;
-export const OP_OUTPOINTINDEX = 0xc9;
-export const OP_INPUTSEQUENCENUMBER = 0xcb;
-export const OP_OUTPUTVALUE = 0xcc;
-export const OP_OUTPUTBYTECODE = 0xcd;
-export const OP_UTXOTOKENCATEGORY = 0xce;
-export const OP_UTXOTOKENCOMMITMENT = 0xcf;
-export const OP_UTXOTOKENAMOUNT = 0xd0;
-export const OP_OUTPUTTOKENCATEGORY = 0xd1;
-export const OP_OUTPUTTOKENCOMMITMENT = 0xd2;
-export const OP_OUTPUTTOKENAMOUNT = 0xd3;
 
 const OP_NAMES: Record<number, string> = {
   [OP_0]: "OP_0",
@@ -199,26 +179,8 @@ const OP_NAMES: Record<number, string> = {
   [OP_SHA256]: "OP_SHA256",
   [OP_HASH256]: "OP_HASH256",
   [OP_CHECKSIGVERIFY]: "OP_CHECKSIGVERIFY",
+  [OP_CHECKDATASIGVERIFY]: "OP_CHECKDATASIGVERIFY",
   [OP_REVERSEBYTES]: "OP_REVERSEBYTES",
-  [OP_INPUTINDEX]: "OP_INPUTINDEX",
-  [OP_ACTIVEBYTECODE]: "OP_ACTIVEBYTECODE",
-  [OP_TXVERSION]: "OP_TXVERSION",
-  [OP_TXINPUTCOUNT]: "OP_TXINPUTCOUNT",
-  [OP_TXOUTPUTCOUNT]: "OP_TXOUTPUTCOUNT",
-  [OP_TXLOCKTIME]: "OP_TXLOCKTIME",
-  [OP_UTXOVALUE]: "OP_UTXOVALUE",
-  [OP_UTXOBYTECODE]: "OP_UTXOBYTECODE",
-  [OP_OUTPOINTTXHASH]: "OP_OUTPOINTTXHASH",
-  [OP_OUTPOINTINDEX]: "OP_OUTPOINTINDEX",
-  [OP_INPUTSEQUENCENUMBER]: "OP_INPUTSEQUENCENUMBER",
-  [OP_OUTPUTVALUE]: "OP_OUTPUTVALUE",
-  [OP_OUTPUTBYTECODE]: "OP_OUTPUTBYTECODE",
-  [OP_UTXOTOKENCATEGORY]: "OP_UTXOTOKENCATEGORY",
-  [OP_UTXOTOKENCOMMITMENT]: "OP_UTXOTOKENCOMMITMENT",
-  [OP_UTXOTOKENAMOUNT]: "OP_UTXOTOKENAMOUNT",
-  [OP_OUTPUTTOKENCATEGORY]: "OP_OUTPUTTOKENCATEGORY",
-  [OP_OUTPUTTOKENCOMMITMENT]: "OP_OUTPUTTOKENCOMMITMENT",
-  [OP_OUTPUTTOKENAMOUNT]: "OP_OUTPUTTOKENAMOUNT",
 };
 
 export function encodeScriptNum(n: number | bigint): Uint8Array {
@@ -324,16 +286,13 @@ export class ScriptBuilder {
 // Function IDs: 0..15 reserved for WOTS+ chain dispatch table C_0..C_15
 const FN_MERKLE = Uint8Array.of(0x10);
 const FN_WOTS = Uint8Array.of(0x11);
-const FN_U32LE = Uint8Array.of(0x12);
-const FN_CSIZE = Uint8Array.of(0x13);
-const FN_TOKPREFIX = Uint8Array.of(0x14);
-const FN_SER_TXOUT = Uint8Array.of(0x15);
 
 const ZEROS_3 = new Uint8Array(3);
 const ZEROS_4 = new Uint8Array(4);
 const ZEROS_8 = new Uint8Array(8);
 const ZEROS_48 = new Uint8Array(48);
 const ZEROS_512 = new Uint8Array(512);
+const ZEROS_1024 = new Uint8Array(1024);
 
 // Shared 7-byte suffix for dynamically generated WOTS+ chain functions:
 // OP_CAT OP_SWAP OP_CAT OP_SHA256 <16> OP_SPLIT OP_DROP
@@ -568,138 +527,6 @@ function buildSlhDsaVerifyBody(skipLengthChecks: boolean): ScriptBuilder {
   return s;
 }
 
-function buildFnU32Le(): ScriptBuilder {
-  return new ScriptBuilder().num(5).op(OP_NUM2BIN).num(4).op(OP_SPLIT, OP_DROP);
-}
-
-function buildFnCsize64(): ScriptBuilder {
-  const s = new ScriptBuilder();
-  s.op(OP_DUP).num(253).op(OP_LESSTHAN, OP_IF);
-  s.num(2).op(OP_NUM2BIN).num(1).op(OP_SPLIT, OP_DROP);
-  s.op(OP_ELSE);
-  s.op(OP_DUP).num(65536).op(OP_LESSTHAN, OP_IF);
-  s.num(3).op(OP_NUM2BIN).num(2).op(OP_SPLIT, OP_DROP);
-  s.data(Uint8Array.of(0xfd)).op(OP_SWAP, OP_CAT);
-  s.op(OP_ELSE);
-  s.op(OP_DUP).num(4294967296n).op(OP_LESSTHAN, OP_IF);
-  s.num(5).op(OP_NUM2BIN).num(4).op(OP_SPLIT, OP_DROP);
-  s.data(Uint8Array.of(0xfe)).op(OP_SWAP, OP_CAT);
-  s.op(OP_ELSE);
-  s.num(8).op(OP_NUM2BIN);
-  s.data(Uint8Array.of(0xff)).op(OP_SWAP, OP_CAT);
-  s.op(OP_ENDIF);
-  s.op(OP_ENDIF);
-  s.op(OP_ENDIF);
-  return s;
-}
-
-function buildFnTokPrefix(): ScriptBuilder {
-  const s = new ScriptBuilder();
-  s.num(2).op(OP_PICK, OP_SIZE, OP_NIP, OP_NOT, OP_IF);
-  s.op(OP_2DROP);
-  s.op(OP_ELSE);
-  s.op(OP_DUP, OP_IF);
-  s.invoke(FN_CSIZE, "CSIZE").num(16);
-  s.op(OP_ELSE);
-  s.num(0);
-  s.op(OP_ENDIF);
-  s.num(2).op(OP_ROLL);
-  s.op(OP_SIZE, OP_DUP, OP_IF);
-  s.invoke(FN_CSIZE, "CSIZE").op(OP_SWAP, OP_CAT);
-  s.num(2).op(OP_ROLL, OP_CAT);
-  s.op(OP_SWAP).num(64).op(OP_ADD);
-  s.op(OP_ELSE);
-  s.op(OP_2DROP);
-  s.op(OP_ENDIF);
-  s.num(2).op(OP_ROLL).num(32).op(OP_SPLIT);
-  s.op(OP_SWAP, OP_TOALTSTACK);
-  s.op(OP_DUP, OP_IF);
-  s.op(OP_BIN2NUM).num(32).op(OP_ADD, OP_ADD);
-  s.op(OP_ELSE);
-  s.op(OP_DROP);
-  s.op(OP_DUP).num(16).op(OP_NUMNOTEQUAL, OP_IF);
-  s.num(32).op(OP_ADD);
-  s.op(OP_ENDIF);
-  s.op(OP_ENDIF);
-  s.num(1).op(OP_NUM2BIN);
-  s.op(OP_FROMALTSTACK, OP_SWAP, OP_CAT);
-  s.data(Uint8Array.of(0xef)).op(OP_SWAP, OP_CAT);
-  s.op(OP_SWAP, OP_CAT);
-  s.op(OP_ENDIF);
-  return s;
-}
-
-function buildFnSerTxOut(): ScriptBuilder {
-  const s = new ScriptBuilder();
-  s.op(OP_CAT);
-  s.op(OP_SIZE).invoke(FN_CSIZE, "CSIZE");
-  s.op(OP_SWAP, OP_CAT);
-  s.op(OP_SWAP).num(8).op(OP_NUM2BIN, OP_SWAP, OP_CAT);
-  return s;
-}
-
-function buildBip143SighashCashTokens(): ScriptBuilder {
-  const s = new ScriptBuilder();
-  s.comment("=== BIP-143 CashTokens + SIGHASH_ALL|UTXOS|FORKID (0x61) ===");
-  s.data(new Uint8Array(0)).data(new Uint8Array(0)).data(new Uint8Array(0)).num(0);
-  s.op(OP_BEGIN);
-  s.op(OP_DUP, OP_OUTPOINTTXHASH);
-  s.op(OP_OVER, OP_OUTPOINTINDEX).invoke(FN_U32LE, "U32LE").op(OP_CAT);
-  s.num(4).op(OP_ROLL, OP_SWAP, OP_CAT);
-
-  s.op(OP_OVER, OP_UTXOVALUE);
-  s.num(2).op(OP_PICK, OP_UTXOTOKENCATEGORY);
-  s.num(3).op(OP_PICK, OP_UTXOTOKENCOMMITMENT);
-  s.num(4).op(OP_PICK, OP_UTXOTOKENAMOUNT);
-  s.invoke(FN_TOKPREFIX, "TOKPREFIX");
-  s.num(3).op(OP_PICK, OP_UTXOBYTECODE);
-  s.invoke(FN_SER_TXOUT, "SER_TXOUT");
-  s.num(4).op(OP_ROLL, OP_SWAP, OP_CAT);
-
-  s.num(2).op(OP_PICK, OP_INPUTSEQUENCENUMBER).invoke(FN_U32LE, "U32LE");
-  s.num(4).op(OP_ROLL, OP_SWAP, OP_CAT);
-
-  s.num(3).op(OP_ROLL, OP_1ADD);
-  s.op(OP_DUP, OP_TXINPUTCOUNT, OP_NUMEQUAL);
-  s.op(OP_UNTIL);
-  s.op(OP_DROP);
-  s.op(OP_HASH256, OP_ROT, OP_HASH256, OP_ROT, OP_HASH256, OP_ROT);
-
-  s.data(new Uint8Array(0)).num(0);
-  s.op(OP_BEGIN);
-  s.op(OP_DUP, OP_OUTPUTVALUE);
-  s.op(OP_OVER, OP_OUTPUTTOKENCATEGORY);
-  s.num(2).op(OP_PICK, OP_OUTPUTTOKENCOMMITMENT);
-  s.num(3).op(OP_PICK, OP_OUTPUTTOKENAMOUNT);
-  s.invoke(FN_TOKPREFIX, "TOKPREFIX");
-  s.num(2).op(OP_PICK, OP_OUTPUTBYTECODE);
-  s.invoke(FN_SER_TXOUT, "SER_TXOUT");
-  s.op(OP_ROT, OP_SWAP, OP_CAT);
-  s.op(OP_SWAP, OP_1ADD);
-  s.op(OP_DUP, OP_TXOUTPUTCOUNT, OP_NUMEQUAL);
-  s.op(OP_UNTIL);
-  s.op(OP_DROP, OP_HASH256);
-
-  s.op(OP_TXVERSION).invoke(FN_U32LE, "U32LE");
-  s.num(4).op(OP_ROLL, OP_CAT);
-  s.num(3).op(OP_ROLL, OP_CAT);
-  s.num(2).op(OP_ROLL, OP_CAT);
-  s.op(OP_INPUTINDEX, OP_OUTPOINTTXHASH, OP_CAT);
-  s.op(OP_INPUTINDEX, OP_OUTPOINTINDEX).invoke(FN_U32LE, "U32LE").op(OP_CAT);
-  s.op(OP_INPUTINDEX, OP_UTXOTOKENCATEGORY);
-  s.op(OP_INPUTINDEX, OP_UTXOTOKENCOMMITMENT);
-  s.op(OP_INPUTINDEX, OP_UTXOTOKENAMOUNT);
-  s.invoke(FN_TOKPREFIX, "TOKPREFIX").op(OP_CAT);
-  s.op(OP_ACTIVEBYTECODE, OP_SIZE).invoke(FN_CSIZE, "CSIZE").op(OP_SWAP, OP_CAT, OP_CAT);
-  s.op(OP_INPUTINDEX, OP_UTXOVALUE).num(8).op(OP_NUM2BIN, OP_CAT);
-  s.op(OP_INPUTINDEX, OP_INPUTSEQUENCENUMBER).invoke(FN_U32LE, "U32LE").op(OP_CAT);
-  s.op(OP_SWAP, OP_CAT);
-  s.op(OP_TXLOCKTIME).invoke(FN_U32LE, "U32LE").op(OP_CAT);
-  s.data(Uint8Array.of(0x61, 0x00, 0x00, 0x00)).op(OP_CAT);
-  s.op(OP_HASH256);
-  return s;
-}
-
 export function buildSlhDsaCheckDataSigScript(): ScriptBuilder {
   const s = new ScriptBuilder();
   s.data(ZEROS_512, "VM_BUDGET_PAD").op(OP_DROP);
@@ -711,7 +538,8 @@ export function buildSlhDsaCheckDataSigScript(): ScriptBuilder {
 }
 
 /**
- * Compile the CHIP-2026-06 Hybrid secp256k1 + SLH-DSA-SHA2-128s P2SH32 redeemScript (1,570 B).
+ * Compile the CHIP-2026-06 Hybrid secp256k1 + SLH-DSA-SHA2-128s P2SH32 redeemScript (CS+CDS).
+ * Entry stack: [compound_sig (7922B), compound_pk (66B), mid (32B = SHA256(preimage))]
  * Matches `buildVaultBitauthTemplate()` byte-for-byte.
  */
 export function buildVaultRedeemScript(
@@ -719,44 +547,53 @@ export function buildVaultRedeemScript(
   _version: VaultScriptVersion = "v3-hybrid-cashtokens"
 ): ScriptBuilder {
   parseHybridCompoundPubkey(compoundPubkey66);
+  const compoundPkHash32 = hash256(compoundPubkey66);
 
   const s = new ScriptBuilder();
-  // 512-byte extra VM budget inside redeemScript (immutable, non-malleable)
-  s.data(ZEROS_512, "VM_BUDGET_PAD").op(OP_DROP);
+  // 1,024-byte extra VM budget inside redeemScript (immutable, non-malleable)
+  s.data(ZEROS_1024, "VM_BUDGET_PAD").op(OP_DROP);
 
-  // 1. Parse CHIP-2026-06 compound sig & pubkey, verify secp256k1 leg first
-  s.comment("=== Parse CHIP-2026-06 Compound Sig & Verify secp256k1 Leg ===");
-  s.num(1).op(OP_SPLIT);
-  s.op(OP_SWAP).data(Uint8Array.of(0x00)).op(OP_CAT, OP_BIN2NUM);
-  s.op(OP_DUP).num(1).num(76).op(OP_WITHIN, OP_VERIFY);
-  s.op(OP_SPLIT);
-  s.op(OP_SIZE).num(7857).op(OP_NUMEQUALVERIFY);
-  s.num(7856).op(OP_SPLIT);
-  s.op(OP_DUP).data(Uint8Array.of(0x61)).op(OP_EQUALVERIFY);
-  s.op(OP_ROT, OP_SWAP, OP_CAT);
+  // 1. Validate mid & Key Commitment, Verify Schnorr via CS + CDS
+  s.comment("=== 1. Validate mid & Key Commitment, Verify Schnorr via CS + CDS ===");
+  s.op(OP_SIZE).num(32).op(OP_NUMEQUALVERIFY);
+  s.op(OP_SWAP);
+  s.op(OP_DUP, OP_HASH256).data(compoundPkHash32, "HYBRID_PK66_HASH256").op(OP_EQUALVERIFY);
 
-  s.data(compoundPubkey66, "HYBRID_PK66");
   s.op(OP_SIZE).num(66).op(OP_NUMEQUALVERIFY);
   s.num(33).op(OP_SPLIT);
   s.num(1).op(OP_SPLIT);
   s.op(OP_SWAP).data(Uint8Array.of(0x08)).op(OP_EQUALVERIFY);
-  s.op(OP_TOALTSTACK, OP_CHECKSIGVERIFY, OP_FROMALTSTACK);
+  s.op(OP_TOALTSTACK);
+
+  s.op(OP_ROT);
+  s.num(1).op(OP_SPLIT);
+  s.op(OP_SWAP).data(Uint8Array.of(0x40)).op(OP_EQUALVERIFY);
+  s.num(64).op(OP_SPLIT);
+  s.op(OP_SIZE).num(7857).op(OP_NUMEQUALVERIFY);
+  s.num(7856).op(OP_SPLIT);
+
+  s.op(OP_SWAP, OP_TOALTSTACK);
+  s.op(OP_OVER, OP_SWAP, OP_CAT);
+  s.num(2).op(OP_PICK);
+  s.op(OP_CHECKSIGVERIFY);
+
+  s.num(2).op(OP_PICK);
+  s.num(2).op(OP_ROLL);
+  s.op(OP_CHECKDATASIGVERIFY);
+
+  s.op(OP_SHA256);
+  s.op(OP_FROMALTSTACK);
+  s.op(OP_FROMALTSTACK);
+  s.op(OP_ROT);
 
   // 2. Dynamic WOTS+ chain dispatch table (Fn 0..15)
   emitDynamicWotsChainTable(s);
 
-  // 3. Register SLH-DSA & BCH sighash subroutines (Fn 16..21)
+  // 3. Register SLH-DSA subroutines (Fn 16 and 17)
   s.defineFn(FN_MERKLE, buildFnMerkle(), "MERKLE");
   s.defineFn(FN_WOTS, buildFnWots(), "WOTS");
-  s.defineFn(FN_U32LE, buildFnU32Le(), "U32LE");
-  s.defineFn(FN_CSIZE, buildFnCsize64(), "CSIZE64");
-  s.defineFn(FN_TOKPREFIX, buildFnTokPrefix(), "TOKPREFIX");
-  s.defineFn(FN_SER_TXOUT, buildFnSerTxOut(), "SER_TXOUT");
 
-  // 4. Reconstruct BCH Sighash 0x61
-  s.raw(buildBip143SighashCashTokens());
-
-  // 5..8. Verify SLH-DSA-SHA2-128s leg (lengths already checked in Section 1)
+  // 4..7. Verify SLH-DSA-SHA2-128s leg (lengths already checked in Section 1)
   s.raw(buildSlhDsaVerifyBody(true));
   return s;
 }
@@ -796,8 +633,9 @@ export function compileVaultContract(
   const cashAddr = encodeCashAddr(prefix, "p2sh", redeemHash32, false);
   const tokenCashAddr = encodeCashAddr(prefix, "p2sh", redeemHash32, true);
   const electrumScripthash = lockingScriptToElectrumScripthash(lockingScript);
-  // scriptSig = OP_PUSHDATA2 <7922> <compoundSig> OP_PUSHDATA2 <len> <redeem>
-  const expectedScriptSigBytes = 3 + HYBRID_COMPOUND_SIG_SIZE + 3 + redeemScript.length;
+  // scriptSig = <7922B compoundSig> <66B compoundPk> <32B mid> <redeemScript>
+  const expectedScriptSigBytes =
+    3 + HYBRID_COMPOUND_SIG_SIZE + (1 + HYBRID_PUBKEY_SIZE) + (1 + 32) + (3 + redeemScript.length);
   return {
     version,
     compoundPubkey66: compoundPubkey66.slice(),
@@ -822,11 +660,13 @@ export function compileVaultContract(
 }
 
 /**
- * Build minimal push-only P2SH32 scriptSig for Schnorr-only hybrid spends:
- *   <7,922-byte CHIP-2026-06 compound sig> <redeemScript>
+ * Build minimal push-only P2SH32 scriptSig for CS+CDS hybrid spends:
+ *   <7,922B compound sig> <66B compound pubkey> <32B mid = SHA256(preimage)> <redeemScript>
  */
 export function buildVaultScriptSig(
   compoundSig7922: Uint8Array,
+  compoundPubkey66: Uint8Array,
+  sighashMid32: Uint8Array,
   redeemScript: Uint8Array
 ): Uint8Array {
   if (compoundSig7922.length !== HYBRID_COMPOUND_SIG_SIZE) {
@@ -834,8 +674,21 @@ export function buildVaultScriptSig(
       `Expected ${HYBRID_COMPOUND_SIG_SIZE}-byte Schnorr+SLH-DSA compound signature, got ${compoundSig7922.length}`
     );
   }
-  if (compoundSig7922[0] !== SCHNORR_SIG_SIZE || compoundSig7922[HYBRID_COMPOUND_SIG_SIZE - 1] !== 0x61) {
-    throw new Error("Invalid Schnorr-only CHIP-2026-06 compound signature framing (expected 0x40 ... 0x61)");
+  if (compoundSig7922[0] !== SCHNORR_SIG_SIZE) {
+    throw new Error("Invalid Schnorr-only CHIP-2026-06 compound signature framing (expected 0x40)");
   }
-  return concatBytes(encodeMinimalPush(compoundSig7922), encodeMinimalPush(redeemScript));
+  if (compoundPubkey66.length !== HYBRID_PUBKEY_SIZE) {
+    throw new Error(
+      `Expected ${HYBRID_PUBKEY_SIZE}-byte compound public key, got ${compoundPubkey66.length}`
+    );
+  }
+  if (sighashMid32.length !== 32) {
+    throw new Error(`Expected 32-byte mid-hash, got ${sighashMid32.length}`);
+  }
+  return concatBytes(
+    encodeMinimalPush(compoundSig7922),
+    encodeMinimalPush(compoundPubkey66),
+    encodeMinimalPush(sighashMid32),
+    encodeMinimalPush(redeemScript)
+  );
 }

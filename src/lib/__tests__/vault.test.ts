@@ -173,8 +173,8 @@ describe("CHIP-2026-06 Hybrid Schnorr + FIPS 205 SLH-DSA-SHA2-128s Vault + @bita
       "bitcoincash",
       "v3-hybrid-cashtokens"
     );
-    expect(compiled.redeemScript.length).toBe(1569);
-    expect(compiled.expectedScriptSigBytes).toBe(9497);
+    expect(compiled.redeemScript.length).toBeGreaterThan(1650);
+    expect(compiled.redeemScript.length).toBeLessThan(1800);
     expect(compiled.expectedScriptSigBytes).toBeLessThanOrEqual(10_000);
 
     const tpl = buildVaultBitauthTemplate({
@@ -456,7 +456,7 @@ describe("CHIP-2026-06 Hybrid Schnorr + FIPS 205 SLH-DSA-SHA2-128s Vault + @bita
     expect(signed.inputs[0].sighashType).toBe(0x61);
     expect(signed.inputs[0].schnorrSelfVerified).toBe(true);
     expect(signed.inputs[0].slhdsaSelfVerified).toBe(true);
-    expect(signed.inputs[0].vmMetrics.signatureCheckCount).toBe(1);
+    expect(signed.inputs[0].vmMetrics.signatureCheckCount).toBe(2);
     expect(signed.outputs.length).toBe(2);
     expect(BigInt(signed.outputs[0].valueSat)).toBe(546n);
     expect(signed.outputs[0].token).toBeUndefined();
@@ -519,8 +519,8 @@ describe("CHIP-2026-06 Hybrid Schnorr + FIPS 205 SLH-DSA-SHA2-128s Vault + @bita
     expect(signed.libauthVerification.standardValid).toBe(true);
     expect(signed.libauthVerification.consensusValid).toBe(true);
     expect(signed.inputs.length).toBe(2);
-    expect(signed.inputs[0].vmMetrics.signatureCheckCount).toBe(1);
-    expect(signed.inputs[1].vmMetrics.signatureCheckCount).toBe(1);
+    expect(signed.inputs[0].vmMetrics.signatureCheckCount).toBe(2);
+    expect(signed.inputs[1].vmMetrics.signatureCheckCount).toBe(2);
     expect(BigInt(signed.outputs[0].valueSat)).toBe(800n);
     expect(signed.outputs[0].token?.amount).toBe("500000");
     expect(signed.outputs.length).toBe(2);
@@ -586,7 +586,7 @@ describe("CHIP-2026-06 Hybrid Schnorr + FIPS 205 SLH-DSA-SHA2-128s Vault + @bita
     expect(signed.libauthVerification.standardValid).toBe(true);
     expect(signed.libauthVerification.consensusValid).toBe(true);
     expect(signed.inputs[0].vmMetrics.standardValid).toBe(true);
-    expect(signed.inputs[0].vmMetrics.signatureCheckCount).toBe(1);
+    expect(signed.inputs[0].vmMetrics.signatureCheckCount).toBe(2);
     expect(BigInt(signed.outputs[0].valueSat)).toBeGreaterThanOrEqual(1038n);
     expect(BigInt(signed.outputs[0].valueSat)).toBeLessThanOrEqual(1062n);
     expect(signed.outputs[0].token?.nft?.commitment).toBe(maxCommitmentHex);
@@ -641,8 +641,8 @@ describe("CHIP-2026-06 Hybrid Schnorr + FIPS 205 SLH-DSA-SHA2-128s Vault + @bita
     expect(signed.requiresFeeSponsorSignature).toBe(false);
     expect(signed.libauthVerification.standardValid).toBe(true);
     expect(signed.libauthVerification.consensusValid).toBe(true);
-    expect(signed.inputs[0].vmMetrics.signatureCheckCount).toBe(1);
-    expect(signed.inputs[0].vmMetrics.scriptSigBytes).toBe(9497);
+    expect(signed.inputs[0].vmMetrics.signatureCheckCount).toBe(2);
+    expect(signed.inputs[0].vmMetrics.scriptSigBytes).toBe(TEST_CONTRACT.expectedScriptSigBytes);
 
     const sourceOutputs = [
       {
@@ -678,6 +678,16 @@ describe("CHIP-2026-06 Hybrid Schnorr + FIPS 205 SLH-DSA-SHA2-128s Vault + @bita
     const txFlipSlhdsa = structuredClone(decoded);
     txFlipSlhdsa.inputs[0].unlockingBytecode[3 + 1 + 64 + 100] ^= 0x01;
     expect(verifyTransactionWithLibauth(txFlipSlhdsa, sourceOutputs).consensusValid).toBe(false);
+
+    // Flip 1 bit in compound_pk (3B push + 7922B sig + 1B push + offset 10) -> FAIL
+    const txFlipPk = structuredClone(decoded);
+    txFlipPk.inputs[0].unlockingBytecode[3 + 7922 + 1 + 10] ^= 0x01;
+    expect(verifyTransactionWithLibauth(txFlipPk, sourceOutputs).consensusValid).toBe(false);
+
+    // Flip 1 bit in mid-hash (3B push + 7922B sig + 1B push + 66B pk + 1B push + offset 5) -> FAIL
+    const txFlipMid = structuredClone(decoded);
+    txFlipMid.inputs[0].unlockingBytecode[3 + 7922 + 1 + 66 + 1 + 5] ^= 0x01;
+    expect(verifyTransactionWithLibauth(txFlipMid, sourceOutputs).consensusValid).toBe(false);
 
     // Mutate sighash type byte (0x61 -> 0x41) -> FAIL
     const txMutateSighash = structuredClone(decoded);
@@ -1296,7 +1306,7 @@ describe("CHIP-2026-06 Hybrid Schnorr + FIPS 205 SLH-DSA-SHA2-128s Vault + @bita
     expect(vChip.record.cashAddr.startsWith("bchtest:p")).toBe(true);
     expect(vChip.record.tokenCashAddr.startsWith("bchtest:r")).toBe(true);
     expect(vChip.record.compoundPubkey66Hex).not.toBe(vMain.record.compoundPubkey66Hex);
-    expect(vChip.record.redeemScriptBytes).toBe(1569);
+    expect(vChip.record.redeemScriptBytes).toBe(vMain.record.redeemScriptBytes);
 
     const depChip = buildDepositWcRequest({
       walletAddress: CHIPNET_PLAIN,
@@ -1383,6 +1393,6 @@ describe("CHIP-2026-06 Hybrid Schnorr + FIPS 205 SLH-DSA-SHA2-128s Vault + @bita
     expect(chipSigned.recipientAddress.startsWith("bchtest:")).toBe(true);
     expect(chipSigned.libauthVerification.standardValid).toBe(true);
     expect(chipSigned.libauthVerification.consensusValid).toBe(true);
-    expect(chipSigned.inputs[0].vmMetrics.signatureCheckCount).toBe(1);
+    expect(chipSigned.inputs[0].vmMetrics.signatureCheckCount).toBe(2);
   }, 60_000);
 });

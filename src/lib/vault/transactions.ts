@@ -14,6 +14,7 @@
  *      supporting plain BCH, CashTokens with minimal satoshis, and CashTokens with above-minimal satoshis.
  */
 
+import { sha256 } from "@noble/hashes/sha2.js";
 import {
   type Input,
   type Output,
@@ -38,6 +39,7 @@ import {
 } from "../crypto/schnorr";
 import {
   HYBRID_COMPOUND_SIG_SIZE,
+  HYBRID_PUBKEY_SIZE,
   SCHNORR_SIG_SIZE,
   parseHybridCompoundPubkey,
 } from "../crypto/secp256k1-check";
@@ -238,7 +240,8 @@ export function estimateVaultSpendSize(
   let size = 10;
   for (const u of utxos) {
     const redeemLen = u.redeemScriptHex.length / 2;
-    const ssigLen = 3 + HYBRID_COMPOUND_SIG_SIZE + 3 + redeemLen;
+    const ssigLen =
+      3 + HYBRID_COMPOUND_SIG_SIZE + (1 + HYBRID_PUBKEY_SIZE) + (1 + 32) + (3 + redeemLen);
     size += 32 + 4 + 3 + ssigLen + 4;
   }
   size += externalP2pkhInputs * 148;
@@ -610,13 +613,19 @@ export function buildAndSignVaultSpend(
   const dummySig = new Uint8Array(HYBRID_COMPOUND_SIG_SIZE);
   dummySig[0] = SCHNORR_SIG_SIZE;
   dummySig[HYBRID_COMPOUND_SIG_SIZE - 1] = 0x61;
+  const dummyMid32 = new Uint8Array(32);
   const dummyP2pkhScriptSig = new Uint8Array(107);
   const dummyInputs: Input[] = [
     ...req.utxos.map((u) => ({
       outpointIndex: u.vout,
       outpointTransactionHash: hexToBytes(u.txid),
       sequenceNumber: DEFAULT_SEQUENCE,
-      unlockingBytecode: buildVaultScriptSig(dummySig, hexToBytes(u.redeemScriptHex)),
+      unlockingBytecode: buildVaultScriptSig(
+        dummySig,
+        hexToBytes(u.compoundPubkey66Hex),
+        dummyMid32,
+        hexToBytes(u.redeemScriptHex)
+      ),
     })),
     ...sponsorUtxos.map((u) => ({
       outpointIndex: u.tx_pos,
@@ -688,38 +697,16 @@ export function buildAndSignVaultSpend(
     }
   }
 
-  // Input-ONLY normalization for recovery of externally-deposited UTXOs that combine
-  // FT > 0 with an empty-commitment immutable NFT (bitfield 0x30 appears as 0x10 to
-  // OP_UTXOTOKENCATEGORY). Outputs are NEVER normalized!
-  const normalizeInputForSighash = (o: Output): Output => {
-    if (
-      o.token &&
-      o.token.amount > 0n &&
-      o.token.nft &&
-      o.token.nft.capability === "none" &&
-      o.token.nft.commitment.length === 0
-    ) {
-      return {
-        lockingBytecode: o.lockingBytecode,
-        valueSatoshis: o.valueSatoshis,
-        token: { amount: o.token.amount, category: o.token.category },
-      };
-    }
-    return o;
-  };
-  const sighashSourceOutputs = sourceOutputs.map(normalizeInputForSighash);
-
   for (let i = 0; i < req.utxos.length; i++) {
     const u = req.utxos[i];
     const redeemScript = hexToBytes(u.redeemScriptHex);
     const secp256k1PrivKey = hexToBytes(u.secp256k1PrivKeyHex);
     const slhdsaSeckey = hexToBytes(u.slhdsaSeckeyHex);
-    const { secp256k1Pubkey33, slhdsaPubkey32 } = parseHybridCompoundPubkey(
-      hexToBytes(u.compoundPubkey66Hex)
-    );
+    const compoundPubkey66 = hexToBytes(u.compoundPubkey66Hex);
+    const { secp256k1Pubkey33, slhdsaPubkey32 } = parseHybridCompoundPubkey(compoundPubkey66);
     const sighashType = 0x61;
 
-    // OP_CHECKSIGVERIFY uses consensus sourceOutputs; SLH-DSA introspection uses sighashSourceOutputs
+    // CS+CDS: mid32 = SHA256(preimage), sighash = SHA256(mid32) = HASH256(preimage)
     const realPreimage = generateSigningSerializationBch(
       {
         inputIndex: i,
@@ -731,20 +718,8 @@ export function buildAndSignVaultSpend(
         signingSerializationType: Uint8Array.of(sighashType),
       }
     );
-    const realSighash = hash256(realPreimage);
-
-    const slhdsaPreimage = generateSigningSerializationBch(
-      {
-        inputIndex: i,
-        sourceOutputs: sighashSourceOutputs,
-        transaction: tx,
-      },
-      {
-        coveredBytecode: redeemScript,
-        signingSerializationType: Uint8Array.of(sighashType),
-      }
-    );
-    const slhdsaSighash = hash256(slhdsaPreimage);
+    const mid32 = sha256(realPreimage);
+    const realSighash = sha256(mid32);
 
     // 1. Deterministic BCH Schnorr leg (64 bytes, signed once per input)
     const schnorrSig64 = bchSchnorrSign(secp256k1PrivKey, realSighash);
@@ -770,7 +745,7 @@ export function buildAndSignVaultSpend(
         baseFrac + spanFrac * 0.1
       );
 
-      const slhdsaSig = slhdsaSign(slhdsaSeckey, slhdsaSighash, {
+      const slhdsaSig = slhdsaSign(slhdsaSeckey, realSighash, {
         addrnd,
         onProgress: (stage, frac) => {
           onProgress?.(
@@ -781,7 +756,12 @@ export function buildAndSignVaultSpend(
       });
 
       const compoundSig = encodeHybridSchnorrCompoundSig(schnorrSig64, slhdsaSig, sighashType);
-      tx.inputs[i].unlockingBytecode = buildVaultScriptSig(compoundSig, redeemScript);
+      tx.inputs[i].unlockingBytecode = buildVaultScriptSig(
+        compoundSig,
+        compoundPubkey66,
+        mid32,
+        redeemScript
+      );
 
       onProgress?.(
         `Verifying input ${i + 1}/${req.utxos.length} in @bitauth/libauth BCH_2026_05 VM`,
@@ -810,7 +790,7 @@ export function buildAndSignVaultSpend(
     }
 
     const signMs = Math.round(performance.now() - tSignStart);
-    const slhdsaSelfVerified = slhdsaVerify(slhdsaPubkey32, chosenSlhdsaSig, slhdsaSighash);
+    const slhdsaSelfVerified = slhdsaVerify(slhdsaPubkey32, chosenSlhdsaSig, realSighash);
     if (!slhdsaSelfVerified) {
       throw new Error(`Internal SLH-DSA verification failed on input #${i}`);
     }

@@ -1,11 +1,12 @@
 /**
  * Annotated Bitauth IDE WalletTemplate (`wallet-template-v0`) builder for
  * CHIP-2026-06 Hybrid secp256k1 (Schnorr) + SLH-DSA-SHA2-128s P2SH32 vaults
- * with CashTokens SIGHASH_UTXOS (0x61).
+ * using CS+CDS (all BCH sighash types).
  */
 
-import { hexToBytes } from "../crypto/bytes";
+import { bytesToHex, hexToBytes } from "../crypto/bytes";
 import { parseHybridCompoundPubkey } from "../crypto/secp256k1-check";
+import { hash256 } from "../bch/cashaddr";
 import type { VaultScriptVersion } from "./script";
 
 export interface BitauthWalletTemplate {
@@ -64,11 +65,11 @@ export interface BitauthWalletTemplate {
       passes?: string[];
     }
   >;
-  supported: ["BCH_2026_05", "BCH_SPEC"];
+  supported: ["BCH_2026_05"];
 }
 
-const VM_BUDGET_PAD_ASM = `// 512-byte extra VM budget. NOT as input, so we avoid malleability.
-<0x${"00".repeat(512)}> OP_DROP`;
+const VM_BUDGET_PAD_ASM = `// Extra VM budget. NOT as input, so we avoid malleability.
+<$(<0><1024>OP_NUM2BIN)> OP_DROP`;
 
 const WOTS_STEP_SUFFIX_ASM = `// Shared 7-byte suffix for each WOTS+ hash chain step:
 // Stack: [prefix, x, prefix, byte(step)] -> [prefix, SHA256(prefix||byte(step)||x)[0..16]]
@@ -208,157 +209,8 @@ OP_2DROP OP_2DROP OP_NIP
 OP_FROMALTSTACK OP_SWAP OP_CAT
 OP_SHA256 <16> OP_SPLIT OP_DROP`;
 
-const FN_LE4_ASM = `// Fn 18 (0x12): Encode unsigned integer as 4-byte little-endian
-<5> OP_NUM2BIN
-<4> OP_SPLIT OP_DROP`;
-
-const FN_VARINT_ASM = `// Fn 19 (0x13): Encode non-negative integer as Bitcoin CompactSize (VarInt)
-OP_DUP <253> OP_LESSTHAN
-OP_IF
-  <2> OP_NUM2BIN <1> OP_SPLIT OP_DROP
-OP_ELSE
-  OP_DUP <65536> OP_LESSTHAN
-  OP_IF
-    <3> OP_NUM2BIN <2> OP_SPLIT OP_DROP
-    <0xfd> OP_SWAP OP_CAT
-  OP_ELSE
-    OP_DUP <4294967296> OP_LESSTHAN
-    OP_IF
-      <5> OP_NUM2BIN <4> OP_SPLIT OP_DROP
-      <0xfe> OP_SWAP OP_CAT
-    OP_ELSE
-      <8> OP_NUM2BIN
-      <0xff> OP_SWAP OP_CAT
-    OP_ENDIF
-  OP_ENDIF
-OP_ENDIF`;
-
-const FN_TOKEN_PREFIX_ASM = `// Fn 20 (0x14): Serialize CashTokens PREFIX_TOKEN (0xef)
-// Input:  [category, commitment, amount]
-// Output: [serialized_token_prefix] (empty if no token)
-<2> OP_PICK OP_SIZE OP_NIP OP_NOT
-OP_IF
-  OP_2DROP  // No token on this UTXO/output -> returns empty byte array
-OP_ELSE
-  // Encode fungible amount (bitfield flag 0x10 = 16)
-  OP_DUP
-  OP_IF
-    <19> OP_INVOKE <16>
-  OP_ELSE
-    <0>
-  OP_ENDIF
-
-  // Encode NFT commitment if non-empty (bitfield flag 0x40 = 64)
-  <2> OP_ROLL OP_SIZE OP_DUP
-  OP_IF
-    <19> OP_INVOKE OP_SWAP OP_CAT
-    <2> OP_ROLL OP_CAT
-    OP_SWAP <64> OP_ADD
-  OP_ELSE
-    OP_2DROP
-  OP_ENDIF
-
-  // Split 32-byte category ID from optional capability byte (flag 0x20 = 32)
-  <2> OP_ROLL <32> OP_SPLIT OP_SWAP OP_TOALTSTACK
-  OP_DUP
-  OP_IF
-    OP_BIN2NUM <32> OP_ADD OP_ADD
-  OP_ELSE
-    OP_DROP
-    OP_DUP <16> OP_NUMNOTEQUAL
-    OP_IF
-      <32> OP_ADD
-    OP_ENDIF
-  OP_ENDIF
-
-  // Assemble 0xef || category(32B) || bitfield(1B) || commitment || amount
-  <1> OP_NUM2BIN
-  OP_FROMALTSTACK OP_SWAP OP_CAT
-  <0xef> OP_SWAP OP_CAT
-  OP_SWAP OP_CAT
-OP_ENDIF`;
-
-const FN_SERIALIZE_OUT_ASM = `// Fn 21 (0x15): Serialize UTXO or transaction output for sighash
-// Input:  [value, token_prefix, locking_bytecode]
-// Output: [LE8(value) || varint(len(token_prefix||bytecode)) || token_prefix || bytecode]
-OP_CAT
-OP_SIZE <19> OP_INVOKE OP_SWAP OP_CAT
-OP_SWAP <8> OP_NUM2BIN OP_SWAP OP_CAT`;
-
-const SIGHASH_V2_ASM = `// ============================================================================
-// 4. Reconstruct BCH Sighash 0x61 (SIGHASH_ALL | SIGHASH_UTXOS | SIGHASH_FORKID)
-// ============================================================================
-// 4a. Accumulate all inputs -> hashPrevouts, hashUtxos, hashSequence
-<0> <0> <0> <0>  // [prevouts='', utxos='', sequences='', i=0]
-OP_BEGIN
-  // Outpoint: txid || LE4(vout)
-  OP_DUP OP_OUTPOINTTXHASH
-  OP_OVER OP_OUTPOINTINDEX <18> OP_INVOKE
-  OP_CAT
-  <4> OP_ROLL OP_SWAP OP_CAT
-
-  // Spent UTXO (including CashTokens)
-  OP_OVER OP_UTXOVALUE
-  <2> OP_PICK OP_UTXOTOKENCATEGORY
-  <3> OP_PICK OP_UTXOTOKENCOMMITMENT
-  <4> OP_PICK OP_UTXOTOKENAMOUNT
-  <20> OP_INVOKE
-  <3> OP_PICK OP_UTXOBYTECODE
-  <21> OP_INVOKE
-  <4> OP_ROLL OP_SWAP OP_CAT
-
-  // Sequence number: LE4(nSequence)
-  <2> OP_PICK OP_INPUTSEQUENCENUMBER <18> OP_INVOKE
-  <4> OP_ROLL OP_SWAP OP_CAT
-
-  // Next input
-  <3> OP_ROLL OP_1ADD
-  OP_DUP OP_TXINPUTCOUNT OP_NUMEQUAL
-OP_UNTIL
-OP_DROP
-OP_HASH256 OP_ROT  // hashSequence
-OP_HASH256 OP_ROT  // hashPrevouts
-OP_HASH256 OP_ROT  // hashUtxos
-
-// 4b. Accumulate all outputs -> hashOutputs
-<0> <0>  // [outputs='', i=0]
-OP_BEGIN
-  OP_DUP OP_OUTPUTVALUE
-  OP_OVER OP_OUTPUTTOKENCATEGORY
-  <2> OP_PICK OP_OUTPUTTOKENCOMMITMENT
-  <3> OP_PICK OP_OUTPUTTOKENAMOUNT
-  <20> OP_INVOKE
-  <2> OP_PICK OP_OUTPUTBYTECODE
-  <21> OP_INVOKE
-  OP_ROT OP_SWAP OP_CAT
-  OP_SWAP OP_1ADD
-  OP_DUP OP_TXOUTPUTCOUNT OP_NUMEQUAL
-OP_UNTIL
-OP_DROP
-OP_HASH256  // hashOutputs
-
-// 4c. Assemble full preimage and double-SHA256 -> 32-byte message M
-OP_TXVERSION <18> OP_INVOKE
-<4> OP_ROLL OP_CAT                                     // || hashPrevouts
-<3> OP_ROLL OP_CAT                                     // || hashUtxos
-<2> OP_ROLL OP_CAT                                     // || hashSequence
-OP_INPUTINDEX OP_OUTPOINTTXHASH OP_CAT                 // || current txid
-OP_INPUTINDEX OP_OUTPOINTINDEX <18> OP_INVOKE OP_CAT   // || LE4(vout)
-OP_INPUTINDEX OP_UTXOTOKENCATEGORY
-OP_INPUTINDEX OP_UTXOTOKENCOMMITMENT
-OP_INPUTINDEX OP_UTXOTOKENAMOUNT
-<20> OP_INVOKE OP_CAT                                  // || current token prefix
-OP_ACTIVEBYTECODE
-OP_SIZE <19> OP_INVOKE OP_SWAP OP_CAT OP_CAT           // || varint || scriptCode
-OP_INPUTINDEX OP_UTXOVALUE <8> OP_NUM2BIN OP_CAT       // || LE8(value)
-OP_INPUTINDEX OP_INPUTSEQUENCENUMBER <18> OP_INVOKE OP_CAT // || LE4(nSequence)
-OP_SWAP OP_CAT                                         // || hashOutputs
-OP_TXLOCKTIME <18> OP_INVOKE OP_CAT                    // || LE4(nLockTime)
-<0x61000000> OP_CAT                                    // || sighash type 0x61
-OP_HASH256                                             // M = HASH256(preimage)`;
-
 const SLHDSA_VERIFY_BODY_HYBRID_ASM = `// ============================================================================
-// 5. Split SLH-DSA Public Key & 7,856-byte Signature, Compute H_msg (m = 30B)
+// 4. Split SLH-DSA Public Key & 7,856-byte Signature, Compute H_msg (m = 30B)
 // ============================================================================
 OP_SWAP
 <16> OP_SPLIT                                          // PK.seed (16B) || PK.root (16B)
@@ -399,7 +251,7 @@ OP_ROT
 OP_REVERSEBYTES <0x00> OP_CAT OP_BIN2NUM                             // md (168-bit BigInt)
 
 // ============================================================================
-// 6. FORS Verification (k = 14 trees, height a = 12)
+// 5. FORS Verification (k = 14 trees, height a = 12)
 // ============================================================================
 // Build compressed ADRS prefixes for FORS_ROOTS (type = 4) and FORS_TREE (type = 3)
 <3> OP_PICK <0x00> OP_CAT                              // PK.seed_pad || layer(0)
@@ -453,7 +305,7 @@ OP_FROMALTSTACK OP_SWAP OP_CAT
 OP_SHA256 <16> OP_SPLIT OP_DROP
 
 // ============================================================================
-// 7. XMSS Hypertree Verification (d = 7 layers, subtree height h' = 9)
+// 6. XMSS Hypertree Verification (d = 7 layers, subtree height h' = 9)
 // ============================================================================
 <0>  // layer = 0
 OP_BEGIN
@@ -489,37 +341,56 @@ OP_BEGIN
 OP_UNTIL
 
 // ============================================================================
-// 8. Final Cleanup & Root Verification
+// 7. Final Cleanup & Root Verification
 // ============================================================================
 OP_DROP OP_NIP OP_NIP OP_NIP
 OP_FROMALTSTACK OP_DROP  // Drop empty SIG_HT remainder
-OP_FROMALTSTACK          // Pop hardcoded PK.root
+OP_FROMALTSTACK          // Pop PK.root (from committed compound_pk)
 OP_EQUAL`;
 
-function buildHybridPreludeAsm(compoundPubkey66Hex: string): string {
-  return `// ============================================================================
-// 1. Parse CHIP-2026-06 Compound Sig & PubKey, Verify secp256k1 Leg First
+function buildHybridPreludeAsm(compoundPkHash32Hex: string): string {
+  return `// Stack on entry: [compound_sig, compound_pk, mid (32B = SHA256(preimage))]
 // ============================================================================
-// Compound signature: frame(secp_sig) || slhdsa_sig (7,856B) || ht (1B = 0x61)
-<1> OP_SPLIT                                           // [len_byte, rest]
-OP_SWAP <0x00> OP_CAT OP_BIN2NUM                       // [rest, L]
-OP_DUP <1> <76> OP_WITHIN OP_VERIFY                    // Enforce 1 <= L <= 75 (0x01..0x4b, non-empty minimal frame())
-OP_SPLIT                                               // [secp_sig, after_secp]
-OP_SIZE <7857> OP_NUMEQUALVERIFY                       // Enforce exact 7,856B SLH-DSA sig + 1B sighash type
-<7856> OP_SPLIT                                        // [secp_sig, slhdsa_sig, ht]
-OP_DUP <0x61> OP_EQUALVERIFY                           // Enforce SIGHASH_ALL | SIGHASH_UTXOS | SIGHASH_FORKID (0x61)
-OP_ROT OP_SWAP OP_CAT                                  // [slhdsa_sig, secp_sig || 0x61]
+// 1. Validate mid & Key Commitment, Verify Schnorr via CS + CDS
+// ============================================================================
+OP_SIZE <32> OP_NUMEQUALVERIFY          // Enforce canonical 32B mid-hash
+OP_SWAP                                 // [sig, mid, key]
 
-// Hardcoded CHIP-2026-06 Compound Public Key (66B):
-//   compressed secp256k1 (33B) || dispatch byte 0x08 (1B) || SLH-DSA-SHA2-128s (32B)
-<0x${compoundPubkey66Hex}>
+// Commit to compound_pk (use OP_HASH256 for 128-bit PQ preimage security,
+// or OP_HASH160 if matching legacy 20-byte P2PKH)
+OP_DUP OP_HASH256 <0x${compoundPkHash32Hex}> OP_EQUALVERIFY
+
+// Parse 66B compound_pk: secp_pk (33B) || 0x08 || slhdsa_pk (32B)
 OP_SIZE <66> OP_NUMEQUALVERIFY
-<33> OP_SPLIT                                          // [slhdsa_sig, secp_sig || 0x61, secp_pk, slhdsa_elem]
-<1> OP_SPLIT                                           // [slhdsa_sig, secp_sig || 0x61, secp_pk, dispatch, slhdsa_pk]
-OP_SWAP <0x08> OP_EQUALVERIFY                          // Enforce hardcoded SLH-DSA-SHA2-128s dispatch byte 0x08
-OP_TOALTSTACK                                          // Altstack: [slhdsa_pk (32B)]
-OP_CHECKSIGVERIFY                                      // Verify secp256k1 Schnorr leg
-OP_FROMALTSTACK                                        // [slhdsa_sig (7,856B), slhdsa_pk (32B)]`;
+<33> OP_SPLIT                           // [sig, mid, secp_pk, slhdsa_elem]
+<1> OP_SPLIT                            // [sig, mid, secp_pk, dispatch, slhdsa_pk]
+OP_SWAP <0x08> OP_EQUALVERIFY
+OP_TOALTSTACK                           // [sig, mid, secp_pk]   Alt: [slhdsa_pk]
+
+// Parse compound_sig: 0x40 || secp_sig (64B) || slhdsa_sig (7,856B) || ht (1B)
+OP_ROT                                  // [mid, secp_pk, sig]
+<1> OP_SPLIT                            // [mid, secp_pk, len_byte, rest]
+OP_SWAP <0x40> OP_EQUALVERIFY           // Strictly require 64B Schnorr (PQ soundness!)
+<64> OP_SPLIT                           // [mid, secp_pk, secp_sig, after_secp]
+OP_SIZE <7857> OP_NUMEQUALVERIFY        // Exact 7,856B SLH-DSA sig + 1B sighash type
+<7856> OP_SPLIT                         // [mid, secp_pk, secp_sig, slhdsa_sig, ht]
+
+// Stash slhdsa_sig on altstack and verify secp_sig || ht against TX sighash
+OP_SWAP OP_TOALTSTACK                   // [mid, secp_pk, secp_sig, ht]  Alt: [slhdsa_pk, slhdsa_sig]
+OP_OVER OP_SWAP OP_CAT                  // [mid, secp_pk, secp_sig, secp_sig || ht]
+<2> OP_PICK                             // [mid, secp_pk, secp_sig, secp_sig || ht, secp_pk]
+OP_CHECKSIGVERIFY                       // [mid, secp_pk, secp_sig]
+
+// Verify the SAME 64B Schnorr sig against SHA256(mid) via OP_CHECKDATASIGVERIFY
+<2> OP_PICK                             // [mid, secp_pk, secp_sig, mid]
+<2> OP_ROLL                             // [mid, secp_sig, mid, secp_pk]
+OP_CHECKDATASIGVERIFY                   // [mid]
+
+// Compute M = SHA256(mid) = HASH256(preimage) -> [slhdsa_sig, slhdsa_pk, M]
+OP_SHA256                               // [M]
+OP_FROMALTSTACK                         // [M, slhdsa_sig]
+OP_FROMALTSTACK                         // [M, slhdsa_sig, slhdsa_pk]
+OP_ROT                                  // [slhdsa_sig, slhdsa_pk, M]   Alt: []`;
 }
 
 /**
@@ -532,30 +403,26 @@ export function buildVaultBitauthTemplate(params: {
   label?: string;
 }): BitauthWalletTemplate {
   const pkHex = params.compoundPubkey66Hex.trim().toLowerCase().replace(/^0x/i, "");
-  parseHybridCompoundPubkey(hexToBytes(pkHex));
+  const pkBytes = hexToBytes(pkHex);
+  parseHybridCompoundPubkey(pkBytes);
+  const compoundPkHash32Hex = bytesToHex(hash256(pkBytes));
 
   const fnDefs = [
     "// ============================================================================",
-    "// 3. Register SLH-DSA & BCH Sighash Subroutines (Functions 16..21)",
+    "// 3. Register SLH-DSA (Functions 16 and 17)",
     "// ============================================================================",
     "<fn_merkle>        <16> OP_DEFINE",
     "<fn_wots_pk>       <17> OP_DEFINE",
-    "<fn_le4>           <18> OP_DEFINE",
-    "<fn_varint>        <19> OP_DEFINE",
-    "<fn_token_prefix>  <20> OP_DEFINE",
-    "<fn_serialize_out> <21> OP_DEFINE",
   ].join("\n");
 
   const prevoutScript = [
     VM_BUDGET_PAD_ASM,
     "",
-    buildHybridPreludeAsm(pkHex),
+    buildHybridPreludeAsm(compoundPkHash32Hex),
     "",
     DYNAMIC_WOTS_TABLE_ASM,
     "",
     fnDefs,
-    "",
-    SIGHASH_V2_ASM,
     "",
     SLHDSA_VERIFY_BODY_HYBRID_ASM,
   ].join("\n");
@@ -594,8 +461,11 @@ export function buildVaultBitauthTemplate(params: {
   const scripts: BitauthWalletTemplate["scripts"] = {
     input_0: {
       name: "input_0",
-      script:
-        "<> // Paste CHIP-2026-06 compound signature here: 0x40 || schnorr_sig(64B) || slhdsa_sig(7856B) || 0x61 (7,922B)",
+      script: [
+        "<> // Paste CHIP-2026-06 compound signature here (0x40 || schnorr_sig(64B) || slhdsa_sig(7856B) || ht(1B))",
+        `<0x${pkHex}> // 66B compound pubkey (secp_pk(33B) || 0x08 || slhdsa_pk(32B))`,
+        "<> // Paste 32B mid-hash = SHA256(sighash_preimage)",
+      ].join("\n"),
       unlocks: "prevout_0",
       passes: ["debug_tx_input_0"],
     },
@@ -616,22 +486,6 @@ export function buildVaultBitauthTemplate(params: {
       name: "Fn 17: wots_pkFromSig",
       script: FN_WOTS_PK_ASM,
     },
-    fn_le4: {
-      name: "Fn 18: LE4 Encoder",
-      script: FN_LE4_ASM,
-    },
-    fn_varint: {
-      name: "Fn 19: CompactSize VarInt",
-      script: FN_VARINT_ASM,
-    },
-    fn_token_prefix: {
-      name: "Fn 20: CashTokens Prefix",
-      script: FN_TOKEN_PREFIX_ASM,
-    },
-    fn_serialize_out: {
-      name: "Fn 21: Serialize Output/UTXO",
-      script: FN_SERIALIZE_OUT_ASM,
-    },
   };
 
   return {
@@ -640,11 +494,11 @@ export function buildVaultBitauthTemplate(params: {
       ? `SphincsVault Hybrid · ${params.label}`
       : "Hybrid secp256k1 + SLH-DSA-SHA2-128s Verifier",
     description:
-      "CHIP-2026-06 Hybrid secp256k1 (Schnorr) + FIPS 205 Pure SLH-DSA-SHA2-128s verifier with CashTokens SIGHASH_UTXOS (0x61) in BCH Script",
+      "CHIP-2026-06 Hybrid secp256k1 + FIPS 205 Pure SLH-DSA-SHA2-128s verifier (CS+CDS, all BCH sighash types) in BCH Script",
     entities: {},
     scenarios,
     scripts,
-    supported: ["BCH_2026_05", "BCH_SPEC"],
+    supported: ["BCH_2026_05"],
   };
 }
 
