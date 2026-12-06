@@ -173,8 +173,8 @@ describe("CHIP-2026-06 Hybrid Schnorr + FIPS 205 SLH-DSA-SHA2-128s Vault + @bita
       "bitcoincash",
       "v3-hybrid-cashtokens"
     );
-    expect(compiled.redeemScript.length).toBeGreaterThan(1650);
-    expect(compiled.redeemScript.length).toBeLessThan(1800);
+    expect(compiled.redeemScript.length).toBe(690);
+    expect(compiled.expectedScriptSigBytes).toBe(9745);
     expect(compiled.expectedScriptSigBytes).toBeLessThanOrEqual(10_000);
 
     const tpl = buildVaultBitauthTemplate({
@@ -668,6 +668,11 @@ describe("CHIP-2026-06 Hybrid Schnorr + FIPS 205 SLH-DSA-SHA2-128s Vault + @bita
     const txStripTok = structuredClone(decoded);
     delete txStripTok.outputs[0].token;
     expect(verifyTransactionWithLibauth(txStripTok, sourceOutputs).consensusValid).toBe(false);
+
+    // Flip 1 bit in 1,024B input filler (3B + 7922B + 1B + 66B + 1B + 32B + 3B + offset 0) -> FAIL
+    const txFlipFiller = structuredClone(decoded);
+    txFlipFiller.inputs[0].unlockingBytecode[3 + 7922 + 1 + 66 + 1 + 32 + 3] ^= 0x01;
+    expect(verifyTransactionWithLibauth(txFlipFiller, sourceOutputs).consensusValid).toBe(false);
 
     // Flip 1 bit in Schnorr leg (OP_PUSHDATA2 3B + frame len 1B + offset 10) -> FAIL
     const txFlipSchnorr = structuredClone(decoded);

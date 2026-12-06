@@ -1,7 +1,8 @@
 /**
  * Annotated Bitauth IDE WalletTemplate (`wallet-template-v0`) builder for
- * CHIP-2026-06 Hybrid secp256k1 (Schnorr) + SLH-DSA-SHA2-128s P2SH32 vaults
- * (CS+CDS, all BCH sighash types, P2SH32 self-pinning for DSProofs, modular PQ-namespaced verifier body).
+ * CHIP-2026-06 Hybrid Schnorr-secp256k1 + SLH-DSA-SHA2-128s P2SH32 vaults
+ * (CS+CDS, all BCH sighash types, P2SH32 self-pinning for DSProofs,
+ * non-malleable input filler, modular PQ-namespaced verifier body).
  */
 
 import { bytesToHex, hexToBytes } from "../crypto/bytes";
@@ -145,7 +146,7 @@ OP_CAT OP_REVERSEBYTES <0x00> OP_CAT OP_BIN2NUM
 // 3. Stash WOTS_PK (type = 1) prefix on altstack, prepare WOTS_HASH (type = 0) prefix
 <3> OP_PICK <0x01> OP_CAT
 <3> OP_PICK OP_CAT
-<0x0000000000000000> OP_CAT
+<0> <8> OP_NUM2BIN OP_CAT
 OP_TOALTSTACK
 <3> OP_ROLL <0x00> OP_CAT
 <3> OP_ROLL OP_CAT
@@ -280,13 +281,13 @@ OP_DUP OP_ROT OP_CAT                                   // R || PK.seed || PK.roo
 <3> OP_ROLL OP_CAT                                     // || M
 OP_SHA256
 OP_CAT                                                 // R || PK.seed || inner
-<0x00000000> OP_CAT                                    // || MGF1 counter 0
+<0> <4> OP_NUM2BIN OP_CAT                              // || MGF1 counter 0 (0x00000000)
 OP_SHA256
 <30> OP_SPLIT OP_DROP                                  // 30-byte digest
 
 // Pad PK.seed to 64-byte SHA-256 block size (PK.seed || 48 zero bytes)
 OP_SWAP
-<0x000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000>
+<0> <48> OP_NUM2BIN
 OP_CAT
 OP_SWAP
 
@@ -308,7 +309,7 @@ OP_REVERSEBYTES <0x00> OP_CAT OP_BIN2NUM                             // md (168-
 <3> OP_PICK <4> OP_NUM2BIN OP_REVERSEBYTES             // BE4(idx_leaf)
 OP_2DUP
 <0x04> OP_SWAP OP_CAT OP_CAT                           // || type=4 || BE4(kp)
-<0x0000000000000000> OP_CAT                            // || height(0) || index(0)
+<0> <8> OP_NUM2BIN OP_CAT                              // || height(0) || index(0)
 OP_ROT <0x03> OP_CAT OP_ROT OP_CAT                     // || type=3 || BE4(kp)
 OP_FROMALTSTACK                                        // Pop SIG_FORS
 OP_ROT OP_TOALTSTACK                                   // Save FORS_ROOTS prefix
@@ -330,7 +331,7 @@ OP_BEGIN
 
   // Hash secret leaf at tree_height = 0
   <7> OP_PICK
-  <0x00000000> OP_CAT                                  // BE4(tree_height = 0)
+  <0> <4> OP_NUM2BIN OP_CAT                            // BE4(tree_height = 0)
   <3> OP_PICK <4> OP_NUM2BIN OP_REVERSEBYTES OP_CAT    // BE4(tree_index)
   <2> OP_ROLL OP_CAT                                   // || secret_leaf
   OP_SHA256 <16> OP_SPLIT OP_DROP
@@ -375,7 +376,7 @@ OP_BEGIN
   <0x505111> OP_INVOKE
 
   // Walk 9-level XMSS Merkle path (type = TREE(2), kp = 0) via Fn 0x505110
-  OP_FROMALTSTACK <0x0200000000> OP_CAT
+  OP_FROMALTSTACK <2> <5> OP_NUM2BIN OP_CAT
   OP_FROMALTSTACK
   <5> OP_ROLL <3> OP_ROLL
   <9> <0x505110> OP_INVOKE
@@ -416,13 +417,13 @@ export function buildVaultBitauthTemplate(params: {
     "<0xaa20> OP_ACTIVEBYTECODE OP_HASH256 <0x87> OP_CAT OP_CAT",
     "OP_INPUTINDEX OP_UTXOBYTECODE OP_EQUALVERIFY",
     "",
-    "// [1] Standard non-malleable VM budget padding (1,024B)",
-    "<$(<0><1024>OP_NUM2BIN)> OP_DROP",
+    "// [1] Non-malleable VM budget padding check (6B): verifies 1,024 zero-byte filler pushed by input_0",
+    "<0> <1024> OP_NUM2BIN OP_EQUALVERIFY",
     "",
     "// [2] Per-UTXO key commitment: HASH256(compound_pk)",
     `<0x${compoundPkHash32Hex}>`,
     "",
-    "// [3] Static, auditable verifier body (constant HASH256 across all UTXOs & contracts)",
+    "// [3] Static, auditable verifier body (639B, constant HASH256 across all UTXOs & contracts)",
     "verifier_body",
   ].join("\n");
 
@@ -464,6 +465,7 @@ export function buildVaultBitauthTemplate(params: {
         "<> // Paste CHIP-2026-06 compound signature here (0x40 || schnorr_sig(64B) || slhdsa_sig(7856B) || ht(1B))",
         `<0x${pkHex}> // 66B compound pubkey (secp_pk(33B) || 0x08 || slhdsa_pk(32B))`,
         "<> // Paste 32B mid-hash = SHA256(sighash_preimage)",
+        "<$(<0><1024>OP_NUM2BIN)>",
       ].join("\n"),
       unlocks: "prevout_0",
       passes: ["debug_tx_input_0"],
@@ -474,7 +476,7 @@ export function buildVaultBitauthTemplate(params: {
       script: prevoutScript,
     },
     verifier_body: {
-      name: "Hybrid secp256k1 + SLH-DSA-SHA2-128s Verifier Body",
+      name: "Hybrid Schnorr-secp256k1 + SLH-DSA-SHA2-128s Verifier Body",
       script: VERIFIER_BODY_ASM,
     },
     wots_step_suffix: {
@@ -495,9 +497,9 @@ export function buildVaultBitauthTemplate(params: {
     $schema: "https://libauth.org/schemas/wallet-template-v0.schema.json",
     name: params.label
       ? `SphincsVault Hybrid · ${params.label}`
-      : "Hybrid secp256k1 + SLH-DSA-SHA2-128s Verifier",
+      : "Hybrid Schnorr-secp256k1 + SLH-DSA-SHA2-128s Verifier",
     description:
-      "CHIP-2026-06 Hybrid secp256k1 + FIPS 205 Pure SLH-DSA-SHA2-128s verifier (CS+CDS, all BCH sighash types, P2SH32 self-pinning for DSProofs, modular PQ-namespaced verifier body) in BCH Script",
+      "CHIP-2026-06 Hybrid Schnorr-secp256k1 + FIPS 205 Pure SLH-DSA-SHA2-128s verifier (CS+CDS, all BCH sighash types, P2SH32 self-pinning for DSProofs, non-malleable input filler, modular PQ-namespaced verifier body) in BCH Script",
     entities: {},
     scenarios,
     scripts,

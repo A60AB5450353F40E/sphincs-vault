@@ -241,7 +241,12 @@ export function estimateVaultSpendSize(
   for (const u of utxos) {
     const redeemLen = u.redeemScriptHex.length / 2;
     const ssigLen =
-      3 + HYBRID_COMPOUND_SIG_SIZE + (1 + HYBRID_PUBKEY_SIZE) + (1 + 32) + (3 + redeemLen);
+      3 +
+      HYBRID_COMPOUND_SIG_SIZE +
+      (1 + HYBRID_PUBKEY_SIZE) +
+      (1 + 32) +
+      (3 + 1024) +
+      (3 + redeemLen);
     size += 32 + 4 + 3 + ssigLen + 4;
   }
   size += externalP2pkhInputs * 148;
