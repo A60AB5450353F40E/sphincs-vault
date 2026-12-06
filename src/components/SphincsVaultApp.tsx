@@ -65,7 +65,7 @@ import { ScriptInspectorTab } from "./ScriptInspectorTab";
 
 type VaultWorkspaceTab = "deposit" | "withdraw" | "activity" | "script";
 
-const PUBLIC_CACHE_KEY = "sphincs_vault_public_cache_v4";
+const PUBLIC_CACHE_KEY = "sphincs_vault_public_cache_v5";
 const BCMR_PREFS_KEY = "sphincsvault_bcmr_prefs_v1";
 const DISCOVERY_GAP_LIMIT = 3;
 const MAX_DISCOVERY_INDEX = 256;

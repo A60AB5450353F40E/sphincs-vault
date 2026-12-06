@@ -106,6 +106,11 @@ export const OP_CHECKSIGVERIFY = 0xad;
 export const OP_CHECKDATASIGVERIFY = 0xbb;
 export const OP_REVERSEBYTES = 0xbc;
 
+// Native Introspection (P2SH32 self-pinning preamble)
+export const OP_INPUTINDEX = 0xc0;
+export const OP_ACTIVEBYTECODE = 0xc1;
+export const OP_UTXOBYTECODE = 0xc7;
+
 const OP_NAMES: Record<number, string> = {
   [OP_0]: "OP_0",
   [OP_1NEGATE]: "OP_1NEGATE",
@@ -181,6 +186,9 @@ const OP_NAMES: Record<number, string> = {
   [OP_CHECKSIGVERIFY]: "OP_CHECKSIGVERIFY",
   [OP_CHECKDATASIGVERIFY]: "OP_CHECKDATASIGVERIFY",
   [OP_REVERSEBYTES]: "OP_REVERSEBYTES",
+  [OP_INPUTINDEX]: "OP_INPUTINDEX",
+  [OP_ACTIVEBYTECODE]: "OP_ACTIVEBYTECODE",
+  [OP_UTXOBYTECODE]: "OP_UTXOBYTECODE",
 };
 
 export function encodeScriptNum(n: number | bigint): Uint8Array {
@@ -283,10 +291,6 @@ export class ScriptBuilder {
   }
 }
 
-// Function IDs: 0..15 reserved for WOTS+ chain dispatch table C_0..C_15
-const FN_MERKLE = Uint8Array.of(0x10);
-const FN_WOTS = Uint8Array.of(0x11);
-
 const ZEROS_3 = new Uint8Array(3);
 const ZEROS_4 = new Uint8Array(4);
 const ZEROS_8 = new Uint8Array(8);
@@ -302,10 +306,15 @@ const WOTS_STEP_SUFFIX = new ScriptBuilder()
   .op(OP_SPLIT, OP_DROP)
   .toBytes();
 
+// PQ-namespaced Function IDs: 0x505100..0x50510f (WOTS+ chains), 0x505110 (Merkle), 0x505111 (WOTS)
+const PQ_FN_PREFIX = Uint8Array.of(0x50, 0x51);
+const FN_MERKLE = Uint8Array.of(0x50, 0x51, 0x10);
+const FN_WOTS = Uint8Array.of(0x50, 0x51, 0x11);
+
 function emitDynamicWotsChainTable(s: ScriptBuilder): void {
-  s.comment("=== Dynamic WOTS+ Hash-Chain Dispatch Table (Fn 0..15) ===");
+  s.comment("=== Dynamic WOTS+ Hash-Chain Dispatch Table (Fns 0x505100..0x50510f) ===");
   s.data(WOTS_STEP_SUFFIX, "WOTS_STEP_SUFFIX");
-  s.num(0).op(OP_DUP).num(15).op(OP_DEFINE);
+  s.num(0).op(OP_DUP).data(Uint8Array.of(0x50, 0x51, 0x0f)).op(OP_DEFINE);
   s.num(14);
   s.op(OP_BEGIN);
   s.data(Uint8Array.of(OP_OVER));
@@ -313,14 +322,16 @@ function emitDynamicWotsChainTable(s: ScriptBuilder): void {
   s.op(OP_CAT);
   s.num(3).op(OP_PICK, OP_CAT);
   s.op(OP_ROT, OP_CAT);
-  s.op(OP_TUCK, OP_OVER, OP_DEFINE);
+  s.op(OP_TUCK, OP_OVER);
+  s.data(PQ_FN_PREFIX).op(OP_SWAP, OP_CAT);
+  s.op(OP_DEFINE);
   s.op(OP_1SUB, OP_DUP, OP_NOT);
   s.op(OP_UNTIL);
   s.op(OP_DROP, OP_SWAP);
   s.data(Uint8Array.of(OP_OVER, 0x01, 0x00));
   s.op(OP_SWAP, OP_CAT);
   s.op(OP_SWAP, OP_CAT);
-  s.num(0).op(OP_DEFINE);
+  s.data(Uint8Array.of(0x50, 0x51, 0x00)).op(OP_DEFINE);
 }
 
 function buildFnMerkle(): ScriptBuilder {
@@ -387,7 +398,9 @@ function buildFnWots(): ScriptBuilder {
   s.num(6).op(OP_PICK).data(ZEROS_3).op(OP_CAT);
   s.num(5).op(OP_PICK, OP_1, OP_NUM2BIN, OP_CAT);
   s.data(ZEROS_3).op(OP_CAT);
-  s.op(OP_SWAP, OP_ROT, OP_INVOKE, OP_NIP);
+  s.op(OP_SWAP, OP_ROT);
+  s.data(PQ_FN_PREFIX).op(OP_SWAP, OP_1, OP_NUM2BIN, OP_CAT);
+  s.op(OP_INVOKE, OP_NIP);
   s.num(4).op(OP_ROLL, OP_SWAP, OP_CAT);
   s.op(OP_FROMALTSTACK);
   s.num(3).op(OP_ROLL);
@@ -538,26 +551,17 @@ export function buildSlhDsaCheckDataSigScript(): ScriptBuilder {
 }
 
 /**
- * Compile the CHIP-2026-06 Hybrid secp256k1 + SLH-DSA-SHA2-128s P2SH32 redeemScript (CS+CDS).
- * Entry stack: [compound_sig (7922B), compound_pk (66B), mid (32B = SHA256(preimage))]
- * Matches `buildVaultBitauthTemplate()` byte-for-byte.
+ * Static, auditable hybrid verifier body (constant HASH256 across all UTXOs & contracts).
+ * Entry stack: [compound_sig (7922B), compound_pk (66B), mid (32B), pk_hash (32B)]
  */
-export function buildVaultRedeemScript(
-  compoundPubkey66: Uint8Array,
-  _version: VaultScriptVersion = "v3-hybrid-cashtokens"
-): ScriptBuilder {
-  parseHybridCompoundPubkey(compoundPubkey66);
-  const compoundPkHash32 = hash256(compoundPubkey66);
-
+export function buildHybridVerifierBody(): ScriptBuilder {
   const s = new ScriptBuilder();
-  // 1,024-byte extra VM budget inside redeemScript (immutable, non-malleable)
-  s.data(ZEROS_1024, "VM_BUDGET_PAD").op(OP_DROP);
 
-  // 1. Validate mid & Key Commitment, Verify Schnorr via CS + CDS
-  s.comment("=== 1. Validate mid & Key Commitment, Verify Schnorr via CS + CDS ===");
+  // 1. Validate Key Commitment & mid, Verify Schnorr via CS + CDS
+  s.comment("=== 1. Validate Key Commitment & mid, Verify Schnorr via CS + CDS ===");
+  s.num(2).op(OP_PICK, OP_HASH256, OP_EQUALVERIFY);
   s.op(OP_SIZE).num(32).op(OP_NUMEQUALVERIFY);
   s.op(OP_SWAP);
-  s.op(OP_DUP, OP_HASH256).data(compoundPkHash32, "HYBRID_PK66_HASH256").op(OP_EQUALVERIFY);
 
   s.op(OP_SIZE).num(66).op(OP_NUMEQUALVERIFY);
   s.num(33).op(OP_SPLIT);
@@ -586,15 +590,47 @@ export function buildVaultRedeemScript(
   s.op(OP_FROMALTSTACK);
   s.op(OP_ROT);
 
-  // 2. Dynamic WOTS+ chain dispatch table (Fn 0..15)
+  // 2. Dynamic WOTS+ chain dispatch table (Fns 0x505100..0x50510f)
   emitDynamicWotsChainTable(s);
 
-  // 3. Register SLH-DSA subroutines (Fn 16 and 17)
+  // 3. Register SLH-DSA helpers (Fns 0x505110 and 0x505111)
   s.defineFn(FN_MERKLE, buildFnMerkle(), "MERKLE");
   s.defineFn(FN_WOTS, buildFnWots(), "WOTS");
 
   // 4..7. Verify SLH-DSA-SHA2-128s leg (lengths already checked in Section 1)
   s.raw(buildSlhDsaVerifyBody(true));
+  return s;
+}
+
+/**
+ * Compile the CHIP-2026-06 Hybrid secp256k1 + SLH-DSA-SHA2-128s P2SH32 redeemScript
+ * (P2SH32 self-pinning preamble + 1,024B budget pad + pk_hash + static verifier_body).
+ * Entry stack: [compound_sig (7922B), compound_pk (66B), mid (32B = SHA256(preimage))]
+ * Matches `buildVaultBitauthTemplate()` byte-for-byte.
+ */
+export function buildVaultRedeemScript(
+  compoundPubkey66: Uint8Array,
+  _version: VaultScriptVersion = "v3-hybrid-cashtokens"
+): ScriptBuilder {
+  parseHybridCompoundPubkey(compoundPubkey66);
+  const compoundPkHash32 = hash256(compoundPubkey66);
+
+  const s = new ScriptBuilder();
+  // [0] P2SH32 self-pinning preamble (12B) for DSProof support
+  s.comment("=== [0] P2SH32 Self-Pinning Preamble ===");
+  s.data(Uint8Array.of(0xaa, 0x20))
+    .op(OP_ACTIVEBYTECODE, OP_HASH256)
+    .data(Uint8Array.of(0x87))
+    .op(OP_CAT, OP_CAT, OP_INPUTINDEX, OP_UTXOBYTECODE, OP_EQUALVERIFY);
+
+  // [1] Standard non-malleable VM budget padding (1,024B)
+  s.data(ZEROS_1024, "VM_BUDGET_PAD").op(OP_DROP);
+
+  // [2] Per-UTXO key commitment: HASH256(compound_pk)
+  s.data(compoundPkHash32, "HYBRID_PK66_HASH256");
+
+  // [3] Static, auditable verifier body
+  s.raw(buildHybridVerifierBody());
   return s;
 }
 
