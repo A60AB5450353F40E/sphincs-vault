@@ -1,6 +1,6 @@
 /**
  * Pure Bitcoin Cash Script (May 2026 Upgrade 12 VM) compiler for:
- *   - CHIP-2026-06 Hybrid Schnorr-secp256k1 + FIPS 205 SLH-DSA-SHA2-128s v2
+ *   - CHIP-2026-06 Hybrid Schnorr-secp256k1 + FIPS 205 SLH-DSA-SHA2-128s
  *     P2SH32 redeemScript (CS+CDS, strict NULLFAIL, init flag, P2SH32 self-pinning,
  *     non-malleable 1,024B input filler, modular 'SLH'-namespaced verifier bodies)
  *   - Standalone SLH-DSA-SHA2-128s CHECKDATASIG verifier
@@ -59,6 +59,7 @@ export const OP_3DUP = 0x6f;
 export const OP_2OVER = 0x70;
 export const OP_2ROT = 0x71;
 export const OP_2SWAP = 0x72;
+export const OP_IFDUP = 0x73;
 export const OP_DROP = 0x75;
 export const OP_DUP = 0x76;
 export const OP_NIP = 0x77;
@@ -89,10 +90,12 @@ export const OP_1ADD = 0x8b;
 export const OP_1SUB = 0x8c;
 export const OP_LSHIFTNUM = 0x8d;
 export const OP_RSHIFTNUM = 0x8e;
+export const OP_NEGATE = 0x8f;
 export const OP_NOT = 0x91;
 export const OP_0NOTEQUAL = 0x92;
 export const OP_ADD = 0x93;
 export const OP_SUB = 0x94;
+export const OP_RSHIFTBIN = 0x99;
 export const OP_NUMEQUAL = 0x9c;
 export const OP_NUMEQUALVERIFY = 0x9d;
 export const OP_NUMNOTEQUAL = 0x9e;
@@ -145,6 +148,7 @@ const OP_NAMES: Record<number, string> = {
   [OP_2OVER]: "OP_2OVER",
   [OP_2ROT]: "OP_2ROT",
   [OP_2SWAP]: "OP_2SWAP",
+  [OP_IFDUP]: "OP_IFDUP",
   [OP_DROP]: "OP_DROP",
   [OP_DUP]: "OP_DUP",
   [OP_NIP]: "OP_NIP",
@@ -171,10 +175,12 @@ const OP_NAMES: Record<number, string> = {
   [OP_1SUB]: "OP_1SUB",
   [OP_LSHIFTNUM]: "OP_LSHIFTNUM",
   [OP_RSHIFTNUM]: "OP_RSHIFTNUM",
+  [OP_NEGATE]: "OP_NEGATE",
   [OP_NOT]: "OP_NOT",
   [OP_0NOTEQUAL]: "OP_0NOTEQUAL",
   [OP_ADD]: "OP_ADD",
   [OP_SUB]: "OP_SUB",
+  [OP_RSHIFTBIN]: "OP_RSHIFTBIN",
   [OP_NUMEQUAL]: "OP_NUMEQUAL",
   [OP_NUMEQUALVERIFY]: "OP_NUMEQUALVERIFY",
   [OP_NUMNOTEQUAL]: "OP_NUMNOTEQUAL",
@@ -342,27 +348,29 @@ function buildFnMerkle(): ScriptBuilder {
 
 function buildFnWots(): ScriptBuilder {
   const s = new ScriptBuilder();
-  s.op(OP_DUP).num(480).num(16);
+  // 1. Compute WOTS+ checksum backward: csum = 480 - sum(32 nibbles of msg_16B)
+  s.op(OP_DUP).num(-480).op(OP_TOALTSTACK).num(16);
   s.op(OP_BEGIN);
-  s.op(OP_ROT).num(1).op(OP_SPLIT);
-  s.op(OP_SWAP).data(Uint8Array.of(0x00)).op(OP_CAT, OP_BIN2NUM);
-  s.op(OP_DUP, OP_4, OP_RSHIFTNUM);
-  s.op(OP_TUCK, OP_4, OP_LSHIFTNUM, OP_SUB, OP_ADD);
-  s.num(3).op(OP_ROLL, OP_SWAP, OP_SUB);
-  s.op(OP_ROT, OP_1SUB);
-  s.op(OP_DUP, OP_NOT);
+  s.op(OP_1SUB, OP_TUCK, OP_SPLIT, OP_DUP);
+  s.num(4).op(OP_RSHIFTBIN, OP_BIN2NUM);
+  s.op(OP_SWAP).data(Uint8Array.of(0x0f)).op(OP_AND, OP_BIN2NUM);
+  s.op(OP_ADD, OP_FROMALTSTACK, OP_ADD, OP_TOALTSTACK);
+  s.op(OP_SWAP, OP_IFDUP, OP_NOT);
   s.op(OP_UNTIL);
-  s.op(OP_DROP, OP_NIP);
+  s.op(OP_DROP, OP_FROMALTSTACK, OP_NEGATE);
 
+  // 2. Pack msg (16B) || (csum << 4) (2B BE) into a 144-bit BigInt
   s.op(OP_4, OP_LSHIFTNUM, OP_2, OP_NUM2BIN, OP_REVERSEBYTES, OP_CAT);
   s.op(OP_REVERSEBYTES).data(Uint8Array.of(0x00)).op(OP_CAT, OP_BIN2NUM);
 
+  // 3. Stash WOTS_PK (type = 1) prefix on altstack, prepare WOTS_HASH (type = 0, + 0x000000) prefix
   s.num(3).op(OP_PICK).data(Uint8Array.of(0x01)).op(OP_CAT);
   s.num(3).op(OP_PICK, OP_CAT).num(0).num(8).op(OP_NUM2BIN, OP_CAT, OP_TOALTSTACK);
   s.num(3).op(OP_ROLL).data(Uint8Array.of(0x00)).op(OP_CAT);
   s.num(3).op(OP_ROLL, OP_CAT);
   s.data(ZEROS_3).op(OP_CAT);
 
+  // 4. Loop over all 35 chains (32 msg + 3 checksum), extracting 4-bit nibbles
   s.data(new Uint8Array(0)).op(OP_2SWAP).num(0).num(140);
   s.op(OP_BEGIN);
   s.num(2).op(OP_PICK, OP_OVER, OP_RSHIFTNUM);
@@ -384,6 +392,7 @@ function buildFnWots(): ScriptBuilder {
   s.op(OP_OVER).num(35).op(OP_NUMEQUAL);
   s.op(OP_UNTIL);
 
+  // 5. Compress all 35 endpoints under WOTS_PK -> 16-byte wots_pk
   s.op(OP_2DROP, OP_2DROP, OP_NIP);
   s.op(OP_FROMALTSTACK, OP_SWAP, OP_CAT);
   s.op(OP_SHA256).num(16).op(OP_SPLIT, OP_DROP);
@@ -455,8 +464,8 @@ export function buildSlhDsaCdsBody(): ScriptBuilder {
   s.op(OP_ROT, OP_CAT);
   s.op(OP_TUCK, OP_OVER);
   s.data(SLH_FN_PREFIX).op(OP_SWAP, OP_CAT, OP_DEFINE);
-  s.op(OP_1SUB, OP_DUP, OP_NOT, OP_UNTIL);
-  s.op(OP_DROP, OP_SWAP);
+  s.op(OP_1SUB, OP_IFDUP, OP_NOT, OP_UNTIL);
+  s.op(OP_SWAP);
   s.data(Uint8Array.of(OP_OVER, 0x01, 0x00));
   s.op(OP_SWAP, OP_CAT, OP_SWAP, OP_CAT);
   s.data(Uint8Array.of(0x53, 0x4c, 0x48, 0x00)).op(OP_DEFINE);
@@ -620,7 +629,7 @@ export function buildHybridVerifierBody(): ScriptBuilder {
 }
 
 /**
- * Compile the CHIP-2026-06 Hybrid Schnorr-secp256k1 + SLH-DSA-SHA2-128s v2 P2SH32 redeemScript:
+ * Compile the CHIP-2026-06 Hybrid Schnorr-secp256k1 + SLH-DSA-SHA2-128s P2SH32 redeemScript:
  *   P2SH32 self-pinning preamble (12B) + 1,024B input filler check (6B)
  *   + compound_pk (67B) + init flag <1> (1B) + static verifier_body.
  * Entry stack: [compound_sig (7922B), mid (32B = SHA256(preimage)), filler (1024 zero bytes)]
@@ -718,7 +727,7 @@ export function compileVaultContract(
 }
 
 /**
- * Build minimal push-only P2SH32 scriptSig for CS+CDS hybrid v2 spends:
+ * Build minimal push-only P2SH32 scriptSig for CS+CDS hybrid spends:
  *   <7,922B compound sig> <32B mid = SHA256(preimage)> <1,024B filler> <redeemScript>
  */
 export function buildVaultScriptSig(
