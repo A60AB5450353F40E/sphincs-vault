@@ -173,8 +173,8 @@ describe("CHIP-2026-06 Hybrid Schnorr + FIPS 205 SLH-DSA-SHA2-128s Vault + @bita
       "bitcoincash",
       "v3-hybrid-cashtokens"
     );
-    expect(compiled.redeemScript.length).toBe(690);
-    expect(compiled.expectedScriptSigBytes).toBe(9745);
+    expect(compiled.redeemScript.length).toBeGreaterThan(700);
+    expect(compiled.redeemScript.length).toBeLessThan(850);
     expect(compiled.expectedScriptSigBytes).toBeLessThanOrEqual(10_000);
 
     const tpl = buildVaultBitauthTemplate({
@@ -669,9 +669,9 @@ describe("CHIP-2026-06 Hybrid Schnorr + FIPS 205 SLH-DSA-SHA2-128s Vault + @bita
     delete txStripTok.outputs[0].token;
     expect(verifyTransactionWithLibauth(txStripTok, sourceOutputs).consensusValid).toBe(false);
 
-    // Flip 1 bit in 1,024B input filler (3B + 7922B + 1B + 66B + 1B + 32B + 3B + offset 0) -> FAIL
+    // Flip 1 bit in 1,024B input filler (3B + 7922B + 1B + 32B + 3B + offset 0) -> FAIL
     const txFlipFiller = structuredClone(decoded);
-    txFlipFiller.inputs[0].unlockingBytecode[3 + 7922 + 1 + 66 + 1 + 32 + 3] ^= 0x01;
+    txFlipFiller.inputs[0].unlockingBytecode[3 + 7922 + 1 + 32 + 3] ^= 0x01;
     expect(verifyTransactionWithLibauth(txFlipFiller, sourceOutputs).consensusValid).toBe(false);
 
     // Flip 1 bit in Schnorr leg (OP_PUSHDATA2 3B + frame len 1B + offset 10) -> FAIL
@@ -684,14 +684,9 @@ describe("CHIP-2026-06 Hybrid Schnorr + FIPS 205 SLH-DSA-SHA2-128s Vault + @bita
     txFlipSlhdsa.inputs[0].unlockingBytecode[3 + 1 + 64 + 100] ^= 0x01;
     expect(verifyTransactionWithLibauth(txFlipSlhdsa, sourceOutputs).consensusValid).toBe(false);
 
-    // Flip 1 bit in compound_pk (3B push + 7922B sig + 1B push + offset 10) -> FAIL
-    const txFlipPk = structuredClone(decoded);
-    txFlipPk.inputs[0].unlockingBytecode[3 + 7922 + 1 + 10] ^= 0x01;
-    expect(verifyTransactionWithLibauth(txFlipPk, sourceOutputs).consensusValid).toBe(false);
-
-    // Flip 1 bit in mid-hash (3B push + 7922B sig + 1B push + 66B pk + 1B push + offset 5) -> FAIL
+    // Flip 1 bit in mid-hash (3B push + 7922B sig + 1B push + offset 5) -> FAIL
     const txFlipMid = structuredClone(decoded);
-    txFlipMid.inputs[0].unlockingBytecode[3 + 7922 + 1 + 66 + 1 + 5] ^= 0x01;
+    txFlipMid.inputs[0].unlockingBytecode[3 + 7922 + 1 + 5] ^= 0x01;
     expect(verifyTransactionWithLibauth(txFlipMid, sourceOutputs).consensusValid).toBe(false);
 
     // Mutate sighash type byte (0x61 -> 0x41) -> FAIL

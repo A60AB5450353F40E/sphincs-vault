@@ -1,15 +1,14 @@
 /**
  * Pure Bitcoin Cash Script (May 2026 Upgrade 12 VM) compiler for:
- *   - CHIP-2026-06 Hybrid Schnorr-secp256k1 + FIPS 205 SLH-DSA-SHA2-128s
- *     P2SH32 redeemScript (CS+CDS, P2SH32 self-pinning, non-malleable 1,024B input filler,
- *     modular PQ-namespaced verifier body)
+ *   - CHIP-2026-06 Hybrid Schnorr-secp256k1 + FIPS 205 SLH-DSA-SHA2-128s v2
+ *     P2SH32 redeemScript (CS+CDS, strict NULLFAIL, init flag, P2SH32 self-pinning,
+ *     non-malleable 1,024B input filler, modular 'SLH'-namespaced verifier bodies)
  *   - Standalone SLH-DSA-SHA2-128s CHECKDATASIG verifier
  */
 
 import { bytesToHex, concatBytes } from "../crypto/bytes";
 import {
   HYBRID_COMPOUND_SIG_SIZE,
-  HYBRID_PUBKEY_SIZE,
   SCHNORR_SIG_SIZE,
   parseHybridCompoundPubkey,
 } from "../crypto/secp256k1-check";
@@ -292,10 +291,10 @@ export class ScriptBuilder {
   }
 }
 
-// PQ-namespaced Function IDs: 0x505100..0x50510f (WOTS+ chains), 0x505110 (Merkle), 0x505111 (WOTS)
-const PQ_FN_PREFIX = Uint8Array.of(0x50, 0x51);
-const FN_MERKLE = Uint8Array.of(0x50, 0x51, 0x10);
-const FN_WOTS = Uint8Array.of(0x50, 0x51, 0x11);
+// 'SLH'-namespaced Function IDs: 0x534c4800..0x534c480f (WOTS+ chains), 0x534c4810 (Merkle), 0x534c4811 (WOTS)
+const SLH_FN_PREFIX = Uint8Array.of(0x53, 0x4c, 0x48);
+const FN_MERKLE = Uint8Array.of(0x53, 0x4c, 0x48, 0x10);
+const FN_WOTS = Uint8Array.of(0x53, 0x4c, 0x48, 0x11);
 
 const ZEROS_3 = new Uint8Array(3);
 const ZEROS_512 = new Uint8Array(512);
@@ -308,29 +307,6 @@ const WOTS_STEP_SUFFIX = new ScriptBuilder()
   .num(16)
   .op(OP_SPLIT, OP_DROP)
   .toBytes();
-
-function emitDynamicWotsChainTable(s: ScriptBuilder): void {
-  s.comment("=== Dynamic WOTS+ Hash-Chain Dispatch Table (Fns 0x505100..0x50510f) ===");
-  s.data(WOTS_STEP_SUFFIX, "WOTS_STEP_SUFFIX");
-  s.num(0).op(OP_DUP).data(Uint8Array.of(0x50, 0x51, 0x0f)).op(OP_DEFINE);
-  s.num(14);
-  s.op(OP_BEGIN);
-  s.data(Uint8Array.of(OP_OVER));
-  s.op(OP_OVER).num(80).op(OP_ADD);
-  s.op(OP_CAT);
-  s.num(3).op(OP_PICK, OP_CAT);
-  s.op(OP_ROT, OP_CAT);
-  s.op(OP_TUCK, OP_OVER);
-  s.data(PQ_FN_PREFIX).op(OP_SWAP, OP_CAT);
-  s.op(OP_DEFINE);
-  s.op(OP_1SUB, OP_DUP, OP_NOT);
-  s.op(OP_UNTIL);
-  s.op(OP_DROP, OP_SWAP);
-  s.data(Uint8Array.of(OP_OVER, 0x01, 0x00));
-  s.op(OP_SWAP, OP_CAT);
-  s.op(OP_SWAP, OP_CAT);
-  s.data(Uint8Array.of(0x50, 0x51, 0x00)).op(OP_DEFINE);
-}
 
 function buildFnMerkle(): ScriptBuilder {
   const s = new ScriptBuilder();
@@ -349,7 +325,7 @@ function buildFnMerkle(): ScriptBuilder {
   s.num(3).op(OP_ROLL, OP_ROT, OP_ROT);
   s.op(OP_IF, OP_SWAP, OP_ENDIF, OP_CAT);
   s.op(OP_FROMALTSTACK);
-  s.num(4).op(OP_PICK).data(ZEROS_3).op(OP_CAT);
+  s.num(4).op(OP_PICK);
   s.num(3).op(OP_PICK, OP_1, OP_NUM2BIN, OP_CAT);
   s.op(OP_OVER, OP_4, OP_NUM2BIN, OP_REVERSEBYTES, OP_CAT);
   s.op(OP_ROT, OP_CAT);
@@ -385,6 +361,7 @@ function buildFnWots(): ScriptBuilder {
   s.num(3).op(OP_PICK, OP_CAT).num(0).num(8).op(OP_NUM2BIN, OP_CAT, OP_TOALTSTACK);
   s.num(3).op(OP_ROLL).data(Uint8Array.of(0x00)).op(OP_CAT);
   s.num(3).op(OP_ROLL, OP_CAT);
+  s.data(ZEROS_3).op(OP_CAT);
 
   s.data(new Uint8Array(0)).op(OP_2SWAP).num(0).num(140);
   s.op(OP_BEGIN);
@@ -393,12 +370,12 @@ function buildFnWots(): ScriptBuilder {
   s.num(4).op(OP_ROLL, OP_SWAP, OP_SUB);
   s.op(OP_ROT, OP_ROT);
   s.num(4).op(OP_ROLL).num(16).op(OP_SPLIT, OP_TOALTSTACK);
-  s.num(6).op(OP_PICK).data(ZEROS_3).op(OP_CAT);
+  s.num(6).op(OP_PICK);
   s.num(5).op(OP_PICK, OP_1, OP_NUM2BIN, OP_CAT);
   s.data(ZEROS_3).op(OP_CAT);
   s.op(OP_SWAP, OP_ROT);
-  s.data(PQ_FN_PREFIX).op(OP_SWAP, OP_1, OP_NUM2BIN, OP_CAT);
-  s.op(OP_INVOKE, OP_NIP);
+  s.data(SLH_FN_PREFIX).op(OP_SWAP, OP_1, OP_NUM2BIN, OP_CAT);
+  s.op(OP_INVOKE);
   s.num(4).op(OP_ROLL, OP_SWAP, OP_CAT);
   s.op(OP_FROMALTSTACK);
   s.num(3).op(OP_ROLL);
@@ -413,20 +390,91 @@ function buildFnWots(): ScriptBuilder {
   return s;
 }
 
-function buildSlhDsaVerifyBody(skipLengthChecks: boolean): ScriptBuilder {
+/**
+ * CHIP-2026-06 Hybrid Schnorr + CDS Prefix.
+ * Entry stack: [compound_sig, mid, compound_pk, init]
+ * Exit stack:  [slhdsa_sig, M, slhdsa_pk, init] (or ['', mid, compound_pk, init] if empty sig)
+ */
+export function buildHybridPrefix(): ScriptBuilder {
   const s = new ScriptBuilder();
-  s.comment("=== SLH-DSA-SHA2-128s VERIFY ===");
-  s.op(OP_SWAP);
-  if (!skipLengthChecks) {
-    s.op(OP_SIZE).num(32).op(OP_NUMEQUALVERIFY);
-  }
+  s.comment("=== CHIP-2026-06 Hybrid Schnorr + CDS Prefix ===");
+  s.op(OP_TOALTSTACK);
+  s.op(OP_ROT, OP_SIZE, OP_IF);
+
+  // Parse compound_sig: 0x40 || secp_sig (64B) || slhdsa_sig (7,856B) || ht (1B)
+  s.num(1).op(OP_SPLIT);
+  s.op(OP_SWAP).data(Uint8Array.of(0x40)).op(OP_EQUALVERIFY);
+  s.num(64).op(OP_SPLIT);
+  s.op(OP_SIZE).num(7857).op(OP_NUMEQUALVERIFY);
+  s.num(7856).op(OP_SPLIT);
+  s.op(OP_SWAP, OP_TOALTSTACK);
+
+  // Parse 66B compound_pk: secp_pk (33B) || 0x08 || slhdsa_pk (32B)
+  s.num(2).op(OP_ROLL);
+  s.op(OP_SIZE).num(66).op(OP_NUMEQUALVERIFY);
+  s.num(33).op(OP_SPLIT);
+  s.num(1).op(OP_SPLIT);
+  s.op(OP_SWAP).data(Uint8Array.of(0x08)).op(OP_EQUALVERIFY);
+  s.op(OP_TOALTSTACK);
+
+  // Verify secp_sig || ht against TX sighash via OP_CHECKSIGVERIFY
+  s.num(2).op(OP_PICK).num(2).op(OP_ROLL, OP_CAT);
+  s.op(OP_OVER, OP_CHECKSIGVERIFY);
+
+  // Enforce canonical 32B mid and verify the SAME 64B Schnorr sig via OP_CHECKDATASIGVERIFY
+  s.num(2).op(OP_PICK, OP_SIZE).num(32).op(OP_NUMEQUALVERIFY);
+  s.op(OP_SWAP, OP_CHECKDATASIGVERIFY);
+
+  // Compute M = SHA256(mid) = HASH256(preimage) -> [M, slhdsa_pk, slhdsa_sig]
+  s.op(OP_SHA256, OP_FROMALTSTACK, OP_FROMALTSTACK);
+
+  s.op(OP_ENDIF);
+  s.op(OP_ROT, OP_ROT, OP_FROMALTSTACK);
+  return s;
+}
+
+/**
+ * FIPS 205 Pure SLH-DSA-SHA2-128s CheckDataSig Body.
+ * Entry stack: [slhdsa_sig (7,856B or ''), msg (<= 9,950B), slhdsa_pk (32B), init (bool)]
+ * Exit stack:  [valid (bool)] (strict NULLFAIL: empty sig -> 0, valid -> 1, invalid non-empty -> abort)
+ */
+export function buildSlhDsaCdsBody(): ScriptBuilder {
+  const s = new ScriptBuilder();
+
+  // 1. Optional One-Time Table & Helper Registration (Fns 'SLH' || 0x00..0x11)
+  s.comment("=== 1. Optional One-Time Table & Helper Registration (Fns 'SLH' || 0x00..0x11) ===");
+  s.op(OP_IF);
+  s.data(Uint8Array.of(OP_NIP)).data(Uint8Array.of(0x53, 0x4c, 0x48, 0x0f)).op(OP_DEFINE);
+  s.data(WOTS_STEP_SUFFIX, "WOTS_STEP_SUFFIX");
+  s.data(Uint8Array.of(OP_SWAP, OP_14)).op(OP_OVER, OP_CAT);
+  s.op(OP_DUP).data(Uint8Array.of(0x53, 0x4c, 0x48, 0x0e)).op(OP_DEFINE);
+  s.num(13).op(OP_BEGIN);
+  s.data(Uint8Array.of(OP_OVER));
+  s.op(OP_OVER).num(80).op(OP_ADD, OP_CAT);
+  s.num(3).op(OP_PICK, OP_CAT);
+  s.op(OP_ROT, OP_CAT);
+  s.op(OP_TUCK, OP_OVER);
+  s.data(SLH_FN_PREFIX).op(OP_SWAP, OP_CAT, OP_DEFINE);
+  s.op(OP_1SUB, OP_DUP, OP_NOT, OP_UNTIL);
+  s.op(OP_DROP, OP_SWAP);
+  s.data(Uint8Array.of(OP_OVER, 0x01, 0x00));
+  s.op(OP_SWAP, OP_CAT, OP_SWAP, OP_CAT);
+  s.data(Uint8Array.of(0x53, 0x4c, 0x48, 0x00)).op(OP_DEFINE);
+
+  s.defineFn(FN_MERKLE, buildFnMerkle(), "MERKLE");
+  s.defineFn(FN_WOTS, buildFnWots(), "WOTS");
+  s.op(OP_ENDIF);
+
+  // 2. Strict NULLFAIL Empty-Signature Check & SLH-DSA Verification
+  s.comment("=== 2. Strict NULLFAIL Empty-Signature Check & SLH-DSA Verification ===");
+  s.op(OP_ROT, OP_SIZE, OP_DUP, OP_IF);
+  s.num(7856).op(OP_NUMEQUALVERIFY);
+  s.op(OP_SWAP, OP_SIZE).num(32).op(OP_NUMEQUALVERIFY);
+
   s.num(16).op(OP_SPLIT);
   s.op(OP_DUP, OP_TOALTSTACK);
 
-  s.num(3).op(OP_ROLL);
-  if (!skipLengthChecks) {
-    s.op(OP_SIZE).num(7856).op(OP_NUMEQUALVERIFY);
-  }
+  s.num(2).op(OP_ROLL);
   s.num(16).op(OP_SPLIT).num(2912).op(OP_SPLIT);
   s.op(OP_TOALTSTACK, OP_TOALTSTACK);
 
@@ -454,6 +502,7 @@ function buildSlhDsaVerifyBody(skipLengthChecks: boolean): ScriptBuilder {
     .op(OP_CAT, OP_BIN2NUM);
   s.op(OP_ROT, OP_REVERSEBYTES).data(Uint8Array.of(0x00)).op(OP_CAT, OP_BIN2NUM);
 
+  // 3. FORS Verification (k = 14 trees, height a = 12)
   s.comment("FORS pkFromSig (k=14, a=12)");
   s.num(3).op(OP_PICK).data(Uint8Array.of(0x00)).op(OP_CAT);
   s.num(2).op(OP_PICK, OP_8, OP_NUM2BIN, OP_REVERSEBYTES, OP_CAT);
@@ -464,7 +513,7 @@ function buildSlhDsaVerifyBody(skipLengthChecks: boolean): ScriptBuilder {
     .num(0)
     .num(8)
     .op(OP_NUM2BIN, OP_CAT);
-  s.op(OP_ROT).data(Uint8Array.of(0x03)).op(OP_CAT, OP_ROT, OP_CAT);
+  s.op(OP_ROT).data(Uint8Array.of(0x03)).op(OP_CAT, OP_ROT, OP_CAT).data(ZEROS_3).op(OP_CAT);
   s.op(OP_FROMALTSTACK, OP_ROT, OP_TOALTSTACK);
 
   s.data(new Uint8Array(0)).op(OP_SWAP);
@@ -481,7 +530,7 @@ function buildSlhDsaVerifyBody(skipLengthChecks: boolean): ScriptBuilder {
   s.num(4).op(OP_ROLL).num(208).op(OP_SPLIT, OP_TOALTSTACK);
   s.num(16).op(OP_SPLIT);
 
-  s.num(7).op(OP_PICK).num(0).num(4).op(OP_NUM2BIN, OP_CAT);
+  s.num(7).op(OP_PICK).data(Uint8Array.of(0x00)).op(OP_CAT);
   s.num(3).op(OP_PICK, OP_4, OP_NUM2BIN, OP_REVERSEBYTES, OP_CAT);
   s.num(2).op(OP_ROLL, OP_CAT);
   s.op(OP_SHA256).num(16).op(OP_SPLIT, OP_DROP);
@@ -504,6 +553,7 @@ function buildSlhDsaVerifyBody(skipLengthChecks: boolean): ScriptBuilder {
   s.op(OP_2DROP, OP_2DROP, OP_NIP);
   s.op(OP_FROMALTSTACK, OP_SWAP, OP_CAT, OP_SHA256).num(16).op(OP_SPLIT, OP_DROP);
 
+  // 4. XMSS Hypertree Verification (d = 7 layers, subtree height h' = 9)
   s.comment("Hypertree verify (d=7, hp=9)");
   s.num(0);
   s.op(OP_BEGIN);
@@ -519,7 +569,7 @@ function buildSlhDsaVerifyBody(skipLengthChecks: boolean): ScriptBuilder {
   s.num(4).op(OP_ROLL);
   s.invoke(FN_WOTS, "WOTS");
 
-  s.op(OP_FROMALTSTACK).num(2).num(5).op(OP_NUM2BIN, OP_CAT);
+  s.op(OP_FROMALTSTACK).num(2).num(8).op(OP_NUM2BIN, OP_CAT);
   s.op(OP_FROMALTSTACK);
   s.num(5).op(OP_ROLL);
   s.num(3).op(OP_ROLL);
@@ -535,80 +585,45 @@ function buildSlhDsaVerifyBody(skipLengthChecks: boolean): ScriptBuilder {
   s.op(OP_DUP, OP_7, OP_NUMEQUAL);
   s.op(OP_UNTIL);
 
-  s.op(OP_DROP);
-  s.op(OP_NIP, OP_NIP, OP_NIP);
+  // 5. Final Cleanup & Strict Root Verification
+  s.op(OP_DROP, OP_NIP, OP_NIP, OP_NIP);
   s.op(OP_FROMALTSTACK, OP_DROP);
   s.op(OP_FROMALTSTACK);
-  s.op(OP_EQUAL);
+  s.op(OP_EQUALVERIFY).num(1);
+  s.op(OP_ELSE);
+  s.op(OP_2DROP, OP_2DROP).num(0);
+  s.op(OP_ENDIF);
   return s;
 }
 
+/**
+ * Standalone pure-BCH-Script SLH-DSA-SHA2-128s CHECKDATASIG.
+ * Entry stack: [sig (7,856B), pk (32B), msg (32B)] -> [bool]
+ */
 export function buildSlhDsaCheckDataSigScript(): ScriptBuilder {
   const s = new ScriptBuilder();
   s.data(ZEROS_512, "VM_BUDGET_PAD").op(OP_DROP);
-  emitDynamicWotsChainTable(s);
-  s.defineFn(FN_MERKLE, buildFnMerkle(), "MERKLE");
-  s.defineFn(FN_WOTS, buildFnWots(), "WOTS");
-  s.raw(buildSlhDsaVerifyBody(false));
+  s.op(OP_SWAP).num(1); // [sig, msg, pk, init=1]
+  s.raw(buildSlhDsaCdsBody());
   return s;
 }
 
 /**
- * Static, auditable hybrid verifier body (639B, constant HASH256 across all UTXOs & contracts).
- * Entry stack: [compound_sig (7922B), compound_pk (66B), mid (32B), pk_hash (32B)]
+ * Static, auditable hybrid verifier body (`hybrid_prefix || slhdsa_cds_body`).
+ * Entry stack: [compound_sig, mid (32B = SHA256(preimage)), compound_pk (66B), init (bool)]
  */
 export function buildHybridVerifierBody(): ScriptBuilder {
   const s = new ScriptBuilder();
-
-  // 1. Validate Key Commitment & mid, Verify Schnorr via CS + CDS
-  s.comment("=== 1. Validate Key Commitment & mid, Verify Schnorr via CS + CDS ===");
-  s.num(2).op(OP_PICK, OP_HASH256, OP_EQUALVERIFY);
-  s.op(OP_SIZE).num(32).op(OP_NUMEQUALVERIFY);
-  s.op(OP_SWAP);
-
-  s.op(OP_SIZE).num(66).op(OP_NUMEQUALVERIFY);
-  s.num(33).op(OP_SPLIT);
-  s.num(1).op(OP_SPLIT);
-  s.op(OP_SWAP).data(Uint8Array.of(0x08)).op(OP_EQUALVERIFY);
-  s.op(OP_TOALTSTACK);
-
-  s.op(OP_ROT);
-  s.num(1).op(OP_SPLIT);
-  s.op(OP_SWAP).data(Uint8Array.of(0x40)).op(OP_EQUALVERIFY);
-  s.num(64).op(OP_SPLIT);
-  s.op(OP_SIZE).num(7857).op(OP_NUMEQUALVERIFY);
-  s.num(7856).op(OP_SPLIT);
-
-  s.op(OP_SWAP, OP_TOALTSTACK);
-  s.op(OP_OVER, OP_SWAP, OP_CAT);
-  s.num(2).op(OP_PICK);
-  s.op(OP_CHECKSIGVERIFY);
-
-  s.num(2).op(OP_PICK);
-  s.num(2).op(OP_ROLL);
-  s.op(OP_CHECKDATASIGVERIFY);
-
-  s.op(OP_SHA256);
-  s.op(OP_FROMALTSTACK);
-  s.op(OP_FROMALTSTACK);
-  s.op(OP_ROT);
-
-  // 2. Dynamic WOTS+ chain dispatch table (Fns 0x505100..0x50510f)
-  emitDynamicWotsChainTable(s);
-
-  // 3. Register SLH-DSA helpers (Fns 0x505110 and 0x505111)
-  s.defineFn(FN_MERKLE, buildFnMerkle(), "MERKLE");
-  s.defineFn(FN_WOTS, buildFnWots(), "WOTS");
-
-  // 4..7. Verify SLH-DSA-SHA2-128s leg (lengths already checked in Section 1)
-  s.raw(buildSlhDsaVerifyBody(true));
+  s.raw(buildHybridPrefix());
+  s.raw(buildSlhDsaCdsBody());
   return s;
 }
 
 /**
- * Compile the CHIP-2026-06 Hybrid Schnorr-secp256k1 + SLH-DSA-SHA2-128s P2SH32 redeemScript (690B):
- *   P2SH32 self-pinning preamble (12B) + 1,024B input filler check (6B) + pk_hash (33B) + verifier_body (639B).
- * Entry stack: [compound_sig (7922B), compound_pk (66B), mid (32B = SHA256(preimage)), filler (1024 zero bytes)]
+ * Compile the CHIP-2026-06 Hybrid Schnorr-secp256k1 + SLH-DSA-SHA2-128s v2 P2SH32 redeemScript:
+ *   P2SH32 self-pinning preamble (12B) + 1,024B input filler check (6B)
+ *   + compound_pk (67B) + init flag <1> (1B) + static verifier_body.
+ * Entry stack: [compound_sig (7922B), mid (32B = SHA256(preimage)), filler (1024 zero bytes)]
  * Matches `buildVaultBitauthTemplate()` byte-for-byte.
  */
 export function buildVaultRedeemScript(
@@ -616,7 +631,6 @@ export function buildVaultRedeemScript(
   _version: VaultScriptVersion = "v3-hybrid-cashtokens"
 ): ScriptBuilder {
   parseHybridCompoundPubkey(compoundPubkey66);
-  const compoundPkHash32 = hash256(compoundPubkey66);
 
   const s = new ScriptBuilder();
   // [0] P2SH32 self-pinning preamble (12B) for DSProof support
@@ -629,10 +643,11 @@ export function buildVaultRedeemScript(
   // [1] Non-malleable VM budget padding check (6B): verifies 1,024 zero-byte filler pushed by input_0
   s.num(0).num(1024).op(OP_NUM2BIN, OP_EQUALVERIFY);
 
-  // [2] Per-UTXO key commitment: HASH256(compound_pk)
-  s.data(compoundPkHash32, "HYBRID_PK66_HASH256");
+  // [2] Per-UTXO compound public key (66B) and table init flag (<1>)
+  s.data(compoundPubkey66, "HYBRID_PK66");
+  s.num(1);
 
-  // [3] Static, auditable verifier body (639B)
+  // [3] Static, auditable verifier body (hybrid_prefix || slhdsa_cds_body)
   s.raw(buildHybridVerifierBody());
   return s;
 }
@@ -672,11 +687,10 @@ export function compileVaultContract(
   const cashAddr = encodeCashAddr(prefix, "p2sh", redeemHash32, false);
   const tokenCashAddr = encodeCashAddr(prefix, "p2sh", redeemHash32, true);
   const electrumScripthash = lockingScriptToElectrumScripthash(lockingScript);
-  // scriptSig = <7922B compoundSig> <66B compoundPk> <32B mid> <1024B filler> <redeemScript>
+  // scriptSig = <7922B compoundSig> <32B mid> <1024B filler> <redeemScript>
   const expectedScriptSigBytes =
     3 +
     HYBRID_COMPOUND_SIG_SIZE +
-    (1 + HYBRID_PUBKEY_SIZE) +
     (1 + 32) +
     (3 + ZEROS_1024.length) +
     encodeMinimalPush(redeemScript).length;
@@ -704,12 +718,11 @@ export function compileVaultContract(
 }
 
 /**
- * Build minimal push-only P2SH32 scriptSig for CS+CDS hybrid spends:
- *   <7,922B compound sig> <66B compound pubkey> <32B mid = SHA256(preimage)> <1,024B filler> <redeemScript>
+ * Build minimal push-only P2SH32 scriptSig for CS+CDS hybrid v2 spends:
+ *   <7,922B compound sig> <32B mid = SHA256(preimage)> <1,024B filler> <redeemScript>
  */
 export function buildVaultScriptSig(
   compoundSig7922: Uint8Array,
-  compoundPubkey66: Uint8Array,
   sighashMid32: Uint8Array,
   redeemScript: Uint8Array
 ): Uint8Array {
@@ -721,17 +734,11 @@ export function buildVaultScriptSig(
   if (compoundSig7922[0] !== SCHNORR_SIG_SIZE) {
     throw new Error("Invalid Schnorr-only CHIP-2026-06 compound signature framing (expected 0x40)");
   }
-  if (compoundPubkey66.length !== HYBRID_PUBKEY_SIZE) {
-    throw new Error(
-      `Expected ${HYBRID_PUBKEY_SIZE}-byte compound public key, got ${compoundPubkey66.length}`
-    );
-  }
   if (sighashMid32.length !== 32) {
     throw new Error(`Expected 32-byte mid-hash, got ${sighashMid32.length}`);
   }
   return concatBytes(
     encodeMinimalPush(compoundSig7922),
-    encodeMinimalPush(compoundPubkey66),
     encodeMinimalPush(sighashMid32),
     encodeMinimalPush(ZEROS_1024),
     encodeMinimalPush(redeemScript)

@@ -39,7 +39,6 @@ import {
 } from "../crypto/schnorr";
 import {
   HYBRID_COMPOUND_SIG_SIZE,
-  HYBRID_PUBKEY_SIZE,
   SCHNORR_SIG_SIZE,
   parseHybridCompoundPubkey,
 } from "../crypto/secp256k1-check";
@@ -240,13 +239,7 @@ export function estimateVaultSpendSize(
   let size = 10;
   for (const u of utxos) {
     const redeemLen = u.redeemScriptHex.length / 2;
-    const ssigLen =
-      3 +
-      HYBRID_COMPOUND_SIG_SIZE +
-      (1 + HYBRID_PUBKEY_SIZE) +
-      (1 + 32) +
-      (3 + 1024) +
-      (3 + redeemLen);
+    const ssigLen = 3 + HYBRID_COMPOUND_SIG_SIZE + (1 + 32) + (3 + 1024) + (3 + redeemLen);
     size += 32 + 4 + 3 + ssigLen + 4;
   }
   size += externalP2pkhInputs * 148;
@@ -627,7 +620,6 @@ export function buildAndSignVaultSpend(
       sequenceNumber: DEFAULT_SEQUENCE,
       unlockingBytecode: buildVaultScriptSig(
         dummySig,
-        hexToBytes(u.compoundPubkey66Hex),
         dummyMid32,
         hexToBytes(u.redeemScriptHex)
       ),
@@ -763,7 +755,6 @@ export function buildAndSignVaultSpend(
       const compoundSig = encodeHybridSchnorrCompoundSig(schnorrSig64, slhdsaSig, sighashType);
       tx.inputs[i].unlockingBytecode = buildVaultScriptSig(
         compoundSig,
-        compoundPubkey66,
         mid32,
         redeemScript
       );
